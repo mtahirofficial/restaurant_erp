@@ -1,0 +1,20 @@
+{
+  "name": "@restaurant/validation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit false --declaration --outDir dist --rootDir src",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@restaurant/types": "workspace:*"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  }
+}

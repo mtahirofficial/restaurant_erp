@@ -1,0 +1,128 @@
+.profit-report-page {
+  min-height: 100vh;
+  padding: 20px;
+  margin: 0;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  background: #f4f6f3;
+  color: #202924;
+  font-family: 'Segoe UI', Arial, sans-serif;
+}
+.profit-report-shell {
+  max-width: 1280px;
+  margin: 0 auto;
+}
+.profit-report-page .report-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 16px;
+}
+.profit-report-page h1 {
+  font-size: 24px;
+  margin: 0;
+}
+.profit-report-page .report-actions h1 {
+  flex: 1;
+}
+.profit-report-page button,
+.profit-report-page input,
+.profit-report-page select {
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid #d4dfd7;
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: white;
+  color: #25382d;
+}
+.profit-report-page button {
+  cursor: pointer;
+  font-weight: 600;
+}
+.profit-report-page button:hover:not(:disabled) {
+  background: #eaf3ee;
+}
+.profit-report-page button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.profit-report-page .report-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  margin-bottom: 16px;
+}
+.report-controls label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.profit-report-page .report-content {
+  background: white;
+  border: 1px solid #dfe7e0;
+  border-radius: 12px;
+  padding: 18px;
+}
+.report-content > p {
+  color: #56645b;
+  font-size: 13px;
+}
+.report-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+  margin: 16px 0;
+}
+.report-stat {
+  background: #f4f7f4;
+  border-radius: 8px;
+  padding: 10px;
+  display: grid;
+  gap: 4px;
+}
+.report-stat span {
+  color: #58685e;
+  font-size: 12px;
+}
+.report-stat strong {
+  font-size: 16px;
+}
+.profit-report-page h2 {
+  font-size: 17px;
+  margin: 20px 0 8px;
+}
+.report-table-wrap {
+  overflow-x: auto;
+}
+.profit-report-page table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.profit-report-page th,
+.profit-report-page td {
+  padding: 9px 8px;
+  text-align: right;
+  border-bottom: 1px solid #e1e8e2;
+  white-space: nowrap;
+}
+.profit-report-page th:first-child,
+.profit-report-page td:first-child {
+  text-align: left;
+  white-space: normal;
+}
+.profit-report-page th {
+  color: #536358;
+  font-size: 12px;
+}
+.report-note {
+  margin: 16px 0 0;
+  line-height: 1.5;
+}
+.report-error {
+  color: #a52d2d;
+}

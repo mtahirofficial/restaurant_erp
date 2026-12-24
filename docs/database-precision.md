@@ -1,0 +1,8 @@
+# Database precision and rounding
+
+- Payable, invoice, order, payment, tax and expense amounts use signed 64-bit integer minor units: one PKR rupee is 100 paisa. SQLite uses `INTEGER`; MySQL uses `BIGINT`.
+- Ingredient quantities use six decimal places. Unit costs are paisa per base unit with six decimal places of precision.
+- MySQL uses `DECIMAL(20,6)` for quantities and costs (`DECIMAL(20,10)` for conversion factors). Drivers must keep MySQL DECIMAL results as strings (`decimalNumbers: false`). Convert strings to the shared fixed-point functions at business boundaries.
+- SQLite has integer storage only for operational quantity/cost values: quantity scaled by 10^6 and unit cost scaled by 10^6 micro-paisa. Currency values remain integer paisa. This avoids NUMERIC-affinity floating-point coercion. SQLite-backed JS operations reject scaled values outside the safe integer range; records needing larger ranges must use native integer bindings rather than JS numbers.
+- Decimal input accepts no more than six fractional digits; excess precision is rejected. PKR text is converted to paisa with half-up rounding at the third fractional digit. WAC is calculated at micro-paisa precision with half-up integer division. Display formatting must happen after calculation and must never feed rounded display values back into stock valuation.
+- `inventory_value_minor` is the rounded paisa value of available stock. Movement-level unit cost retains six decimals of paisa precision, so a sum of individually rounded displayed line amounts can differ by a paisa from a rounded aggregate. Reconciliation uses the integer value projection and full-precision movement costs.

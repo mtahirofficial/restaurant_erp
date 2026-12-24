@@ -1,0 +1,8 @@
+node_modules/
+pnpm-lock.yaml
+.pnpm-store/
+.next/
+.next-dev/
+dist/
+apps/web/next-env.d.ts
+apps/desktop/src-tauri/target/

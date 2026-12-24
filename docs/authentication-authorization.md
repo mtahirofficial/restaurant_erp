@@ -1,0 +1,41 @@
+# Authentication and authorization
+
+The Express API is the authority for cloud identities, roles, permissions, sessions, account status and branch scope. MySQL user/session data is never accessed by the browser or desktop application directly. API responses never include password hashes or refresh tokens. Access and rotating refresh credentials are `HttpOnly`, `Secure`, `SameSite=None` cookies; browser write requests include the readable CSRF cookie value as `X-CSRF-Token`. CORS must list only trusted web and Tauri origins. Production deployments must use HTTPS.
+
+## Sign-in identity
+
+The organization code is required because email and username uniqueness is organization-scoped. Sign in with `POST /api/auth/login` and `{ organizationCode, identifier, password, branchCode?, branchId?, deviceId? }`. Browser users enter the human-readable branch code (for example `MAIN`); the API resolves it only inside the authenticated organization and still verifies branch assignment. Owner accounts can leave it blank. The older `branchId` field remains accepted for existing clients. The POS sends its registered device ID; the server checks that device is active and selects its registered branch. Web sessions do not send a device ID. Existing users from the first schema migration are backfilled with their email as username.
+
+Passwords are Argon2id hashes. New passwords must have at least 12 characters. Login attempts are tracked by keyed hashes of normalized identifier and remote address; repeated attempts are throttled for 15 minutes. User-level lockout also applies after repeated failures. Forgot password issues a single-use, 30-minute token, stores only its SHA-256 digest, and sends it through configured SMTP. The API responds generically for known and unknown addresses.
+
+## Sessions and routes
+
+Access cookies last 15 minutes. Rotating refresh cookies last 30 days and only their hashes are stored. A previously used refresh token revokes the active token family. Logout, password changes, reset, account deactivation and device deactivation revoke active sessions. `GET /api/auth/me` computes current role permissions from MySQL on each request, so permission edits take effect without waiting for a stale client token.
+
+Implemented auth routes: `POST /api/auth/login`, `/logout`, `/refresh`, `/change-password`, `/forgot-password`, `/reset-password`, `/offline-grant`; `GET /api/auth/me`.
+
+User routes: `GET/POST /api/users`, `GET/PATCH/DELETE /api/users/:id`, `GET/PUT /api/users/:id/branches`, `PUT /api/users/:id/roles`, `GET/PUT /api/users/:id/stock-locations`, `GET /api/auth/sessions`, `DELETE /api/auth/sessions/:id`.
+
+Role/permission routes: `GET/POST /api/roles`, `PATCH/DELETE /api/roles/:id`, `GET /api/permissions`.
+
+Device routes: `GET/POST /api/devices`, `PATCH/DELETE /api/devices/:id`.
+
+### Initial IMR branch POS bootstrap
+
+The API package provides `pnpm --filter @restaurant/api pos:bootstrap` for the initial `imr` POS when no branch exists yet. Run it interactively from the workspace root with API MySQL settings configured. It verifies an active IMR Owner's username/email and password and requires the Owner's explicit `devices.manage` permission. In one MySQL transaction it creates the `MAIN` / `Main Branch` branch if absent, creates its active branch stock location if none exists, and registers one active POS device (`POS-MAIN-01`). It writes the generated registered device UUID to the ignored `apps/desktop/.env.local`, preserving other local Vite settings. Re-running returns the existing active POS device UUID; inactive or conflicting records are not silently reactivated or replaced. The command writes audit records for newly created branch/device records and does not create users, roles, passwords, or sample catalog data.
+
+Run the desktop POS after bootstrap with `pnpm --filter @restaurant/desktop dev`. Provision the branch's catalog and opening inventory through the authorized provisioning process before taking sales. The branch/device bootstrap alone does not create products, recipes, tax configuration, customers, or stock.
+
+All protected API requests use a current session, and administrative routes require explicit permission codes such as `users.create`, `roles.manage`, and `devices.manage`. User lookup and updates include the authenticated organization ID in every predicate. Branch access checks verify that the branch is active and owned by the authenticated organization before assignment. Owners can access every active organization branch; other users need an assignment. Cashier branch access is pinned to the branch in the current session. Warehouse and other branchless stock locations use explicit `user_stock_location_access` grants. Branch stock locations inherit assigned branch access. Role names do not grant API permissions.
+
+## Offline POS authorization
+
+Only a successful online login from an active registered POS device can create the cache. The API signs a grant containing user identity, branch, roles, permissions and issue/expiry times with an RSA private key. The desktop verifies that signature against `VITE_AUTH_OFFLINE_PUBLIC_KEY`, requires the configured `VITE_POS_DEVICE_ID` to match the grant and stores the signed grant and CSRF value as AES-GCM ciphertext in local SQLite. This cache is allowed before the device row arrives in the local database: its device scope is checked against the configured UUID and signed grant, then the user can install the branch snapshot after sign-in. Migration 021 removes only the cache table's device foreign key and preserves existing ciphertext rows. The 256-bit encryption key is derived from the account password with PBKDF2-HMAC-SHA-256 (600,000 iterations) and a per-write random 128-bit salt; AES-GCM uses a random 96-bit nonce. The password is never persisted. Users must re-enter their password to unlock offline access and to refresh the cache after reconnecting. Grants expire after 24 hours. No password hash, access token or refresh token is cached. A previously authenticated user can continue within cached permissions while disconnected; an unknown user cannot create a cache or log in offline.
+
+When online returns, the POS asks the user to re-enter their password, refreshes the API session, reloads permissions, and replaces the encrypted grant. Inactive, revoked, expired or deactivated-device sessions clear the cache and require online sign-in. Revocation cannot be known while the POS is offline; the 24-hour grant expiry bounds this risk. PBKDF2 is a password-based defense against casual database disclosure, not a replacement for OS credential protection; a weak password and offline guessing remain risks. Local application replacement can alter client-side behavior, so use OS account protections, disk encryption, restricted device access, and register one dedicated device per branch. Offline actions are not cloud-authorized until synchronization is implemented.
+
+## Configuration
+
+Copy `apps/api/.env.example` to `apps/api/.env`. Generate a long random `AUTH_ACCESS_SECRET` and an RSA key pair dedicated to offline authorization. For example, OpenSSL can generate a 3072-bit RSA key with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out offline-private.pem` and its public key with `openssl pkey -in offline-private.pem -pubout -out offline-public.pem`. Keep the private key on the API host and set `AUTH_OFFLINE_PRIVATE_KEY_PATH`. Put the public key into `apps/desktop/.env` as `VITE_AUTH_OFFLINE_PUBLIC_KEY` (PEM text or its base64 DER body). Set SMTP host, credentials and sender for password reset delivery. The POS bootstrap command writes the registered device UUID into ignored `apps/desktop/.env.local`; never put private signing keys or SMTP credentials in frontend environment variables.
+
+Authentication migrations are additive versions `002_authentication.sql` and `003_offline_auth_cache.sql` for SQLite and version `002_authentication.sql` for MySQL. The desktop embeds its SQLite migrations; the API CLI applies cloud migrations. POS-specific customer and lifecycle permissions are introduced in MySQL migrations `003_pos_permissions.sql` and `004_pos_workflow_permissions.sql`, with matching SQLite permissions in versions 005 and 006. Existing organization/user rows remain and usernames are backfilled.

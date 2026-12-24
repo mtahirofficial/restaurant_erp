@@ -1,0 +1,75 @@
+# Phase 9B.2 implementation report
+
+## Status
+
+Cloud application and a limited desktop inbound path are implemented. **Full bidirectional synchronization is incomplete.** The desktop stops at an unsupported change without advancing its cursor. No working database was migrated during this work.
+
+The API and Web development servers were started on ports 4000 and 3000. Desktop Vite runs on 1420 with a separate native test profile. The API uses an isolated local MySQL test database. These instances do not establish that a real registered POS device has completed an interactive checkout.
+
+## Processing and authority
+
+The existing outbox and inbox remain the transport. Upload receipt is recorded separately from application. A request to `POST /api/sync/process` processes up to 20 pending events for the authenticated device. The processor locks the inbox row, checks the contract, scope, declared prerequisites and earlier events in the same aggregate, then writes canonical records, audit and the applied-feed entry in one MySQL transaction. A failed transaction rolls back the business writes. A separate transaction records the outcome. Repeat application returns the stored terminal state.
+
+Missing prerequisites remain pending. Cycles and unsupported contracts fail permanently. Conflicting balances, identities and stale master records require review. Database failures are retryable. Independent aggregates can progress across a rejected device sequence. The contiguous sequence is retained for reporting, and incoming sequence jumps are bounded relative to the highest retained sequence. The dependency walk is bounded to 256 events.
+
+`GET /api/sync/changes` returns only applied events using a commit-ordered cursor. The desktop validates each event and invokes the native SQLite reducer. The reducer uses one immediate transaction for the projection, inbox receipt and cursor. It checks for pending local changes and leaves the cursor unchanged on failure. Replays with matching content are harmless. Master updates use recorded timestamps to reject stale changes. Local ingredient edit markers are cleared during inbound projection to avoid re-emitting an outgoing change.
+
+## Cloud coverage
+
+The following lists implemented handlers. A handler is not equivalent to full end-to-end verification. The isolated MySQL integration test covers the entries marked tested. Other rows need dedicated live integration cases before rollout.
+
+| Events                                                                                                                                                                  | Canonical tables                                                                                            | Verification                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `customer.create`, `customer.update`                                                                                                                                    | `customers`                                                                                                 | Tested                                                                                                            |
+| `ingredient.created`, `ingredient.updated`                                                                                                                              | `ingredients`                                                                                               | Implemented, dedicated live test pending                                                                          |
+| `recipe.version.created`                                                                                                                                                | `recipes`, `recipe_items`                                                                                   | Implemented, dedicated live test pending                                                                          |
+| `unit_conversion.updated`                                                                                                                                               | `unit_conversions`                                                                                          | Implemented, dedicated live test pending                                                                          |
+| `supplier.saved`                                                                                                                                                        | `suppliers`                                                                                                 | Implemented, dedicated live test pending                                                                          |
+| `order.draft.saved`, `order.finalized`, `order.completed`, `order.voided`                                                                                               | `orders`, `order_items`, `order_payments`, `order_refunds`, `order_item_recipe_snapshots`, inventory tables | Finalization and void tested; draft and completion live tests pending                                             |
+| `invoice.issued`                                                                                                                                                        | `customer_invoices`                                                                                         | Tested                                                                                                            |
+| `inventory.adjustment`, `inventory.wastage`, `inventory_count.finalized`                                                                                                | `stock_adjustments`, `stock_wastage`, `inventory_counts`, their items and ledger                            | Adjustment and count tested; wastage live test pending                                                            |
+| `purchase_order.created`, `purchase_order.approved`, `purchase.received`                                                                                                | `purchase_orders`, `purchase_invoices` and their items, inventory tables                                    | Tested                                                                                                            |
+| `supplier_payment.created`, `supplier_return.finalized`                                                                                                                 | `supplier_payments`, `supplier_payment_allocations`, `supplier_returns` and their items, inventory tables   | Payment tested; return live test pending                                                                          |
+| `transfer.created`, `transfer.submitted`, `transfer.approved`, `transfer.dispatched`, `transfer.receipt.created`, `transfer.cancelled`, `transfer.discrepancy.resolved` | `stock_transfers`, transfer items, receipts, discrepancies, stock locations and ledger                      | Creation through dispatch, two partial receipts and discrepancy resolution tested; cancellation live test pending |
+| `printer.configured`, `printing.kitchen.queued/submitted/failed/cancelled`, `printing.invoice.queued/submitted/failed/cancelled`                                        | `printer_devices`, kitchen and invoice print jobs and attempts                                              | Configuration and kitchen queued/submitted tested; remaining live tests pending                                   |
+| `recipe.item.created`                                                                                                                                                   | None                                                                                                        | Legacy transport only, no v2 contract                                                                             |
+
+Inventory results captured by migration 023 are used for new sale, void and purchase events. Older v2 events without the required committed results remain transport-compatible but are not automatically applied. Their historical payloads are unchanged. Count finalization links the separately posted adjustment rather than posting it again. The processor compares the expected balances and costs with cloud state and records a conflict when they differ. Transfer receipts use the captured dispatch cost and destination result.
+
+## Desktop inbound coverage
+
+| Events                                                                   | Native reducer                              | Verification                                                             |
+| ------------------------------------------------------------------------ | ------------------------------------------- | ------------------------------------------------------------------------ |
+| `customer.create/update`                                                 | `customers`                                 | SQLite replay, rollback and scope tests                                  |
+| `ingredient.created/updated`                                             | `ingredients`                               | SQLite update and outbox-echo test                                       |
+| `recipe.version.created`                                                 | `recipes`, `recipe_items`                   | Implemented; dedicated reducer test pending                              |
+| `unit_conversion.updated`                                                | `unit_conversions`                          | Implemented; dedicated reducer test pending                              |
+| `supplier.saved`                                                         | `suppliers`                                 | Implemented; dedicated reducer test pending                              |
+| `inventory.adjustment`, `inventory.wastage`, `inventory_count.finalized` | Inventory documents, movements and balances | Real SQLite producer-to-reducer replay, rollback and stale-balance tests |
+| Sales, invoices, purchasing, transfers and printing                      | No desktop reducer yet                      | Download stops at the event and preserves the cursor                     |
+
+Inventory projection requires the location to belong to the receiving branch and the local balance and WAC to match the event's recorded before-state. It writes the recorded result and movement once. Count finalization links the already-projected adjustment without posting it again. Missing actors, references or conflicting stock require review. This does not yet project transfers or central-warehouse stock onto another branch.
+
+Cross-branch MySQL dispatch and receipt are supported by the cloud handler. The destination SQLite database lacks a safe projection of the source location, transit location and referenced identities. Receiving on a disconnected destination cannot work until an authorized transfer projection and its ledger handling are implemented and tested. An offline device cannot see an unsynchronized dispatch. Web-origin business writes also need an applied-change publisher before they can appear in this feed.
+
+Conflict rows retain the original event for review. There is no controlled conflict-resolution or event-repair interface yet. Do not edit historical events or manually mark them applied. A reviewed correction and retry workflow is required before production use. Legacy events without committed results need a separately reviewed recovery decision.
+
+## Changes and migrations
+
+- API sync modules `dependencies.ts`, `materialize.ts`, `materialize-db.ts`, `materialize-master.ts`, `materialize-inventory.ts`, `materialize-purchasing.ts`, `materialize-sale.ts`, `materialize-transfer.ts`, `materialize-printing.ts`, `routes.ts`, `sync.test.ts` and `materialize.mysql.test.ts`.
+- Shared `packages/types/src/sync-events.ts` and `packages/validation/src/sync-events.ts`.
+- Desktop `src/sync-client.ts`, `src/pos/PosApp.tsx`, `vite.config.ts`, `package.json`, `src-tauri/src/inbound.rs`, `src-tauri/src/inbound_inventory.rs` and `src-tauri/src/lib.rs`. Workspace dependency metadata was updated in `pnpm-lock.yaml`.
+- SQLite `022_cloud_application_status.sql`, `023_committed_inventory_results.sql` and `024_inbound_inventory_projection.sql`, registered with Tauri. Version 24 prevents a duplicate local audit when projecting an adjustment and preserves the original audit ID.
+- MySQL `020_sync_materialization_engine.sql`, `021_materialization_snapshots.sql`, `022_commit_ordered_change_feed.sql` and `023_order_sync_scope.sql`.
+
+## Verification
+
+- API suite completed with 89 passing and 2 skipped opt-in MySQL tests. The new sync integration test passed separately against an isolated, migrated local MySQL database. It covers out-of-order prerequisites, cycles, independent events, concurrent application, rollback on conflict, sale and void, invoice, purchase receipt, count, cross-branch transfer and partial receipts, and selected printing events. It also generates real SQLite checkout and purchase-receipt outbox rows, applies them to MySQL, checks the resulting ledger and WAC, and exercises existing Web checkout.
+- SQLite repository and migration tests passed as part of the API suite. All 11 native tests passed using temporary SQLite files, including real inventory producer-to-reducer projection and rollback.
+- API, Desktop, Web and shared-package typechecks passed. API, Desktop and Web builds and Web tests passed.
+- Root lint reported six existing errors in `apps/desktop/scripts/dev.cjs`, `apps/desktop/tests/printing-ui-check.mjs` and `scripts/ensure-pnpm-shim.cjs`. Root format check reported `apps/api/src/management/management.integration.test.ts`.
+- No full two-device desktop checkout and inbound run was verified. The native development build compiled and the isolated WebView was started. No physical printer was tested.
+
+## Deployment
+
+Back up the target MySQL and SQLite databases and test migrations on copies first. Apply the additive MySQL migrations with `npx pnpm --filter @restaurant/api db:mysql:migrate`, then run `db:mysql:status` and `db:mysql:check` through the same command prefix. Release the API and Desktop together after the missing inbound and recovery workflows are resolved. Desktop migrations run through the existing Tauri migration list. Do not reset a database or rewrite historical event payloads. Keep request processing bounded; no permanent worker is required.

@@ -1,0 +1,49 @@
+{
+  "name": "@restaurant/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/apps/api/src/index.js",
+    "typecheck": "tsc --noEmit",
+    "db:mysql:migrate": "tsx src/db/cli.ts mysql migrate",
+    "db:mysql:status": "tsx src/db/cli.ts mysql status",
+    "db:mysql:check": "tsx src/db/cli.ts mysql check",
+    "organization:bootstrap": "tsx src/organizations/bootstrap-cli.ts",
+    "pos:bootstrap": "tsx src/devices/bootstrap-cli.ts",
+    "pos:demo-menu": "tsx src/pos/demo-menu-cli.ts",
+    "pos:demo-inventory": "tsx src/pos/demo-inventory-cli.ts",
+    "db:sqlite:migrate": "tsx src/db/cli.ts sqlite migrate",
+    "db:sqlite:status": "tsx src/db/cli.ts sqlite status",
+    "db:sqlite:check": "tsx src/db/cli.ts sqlite check",
+    "db:sqlite:recover:018": "tsx src/db/recover-018.ts",
+    "auth:create-owner": "tsx src/auth/create-owner.ts",
+    "test": "tsx --test src/db/database.test.ts src/db/mysql-migrate.test.ts src/db/recover-018.test.ts src/auth/auth.test.ts src/sync/sync.test.ts src/sync/materialize.mysql.test.ts src/devices/bootstrap.test.ts src/reports/profit.test.ts src/pos/catalog-availability.test.ts src/pos/load-draft.test.ts src/pos/web-checkout.test.ts src/pos/web-checkout.mysql.test.ts"
+  },
+  "dependencies": {
+    "@restaurant/business-logic": "workspace:*",
+    "@restaurant/validation": "workspace:*",
+    "argon2": "^0.45.2",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^9.0.0",
+    "mysql2": "^3.15.3",
+    "nodemailer": "^10.6.6",
+    "sql.js": "^1.13.0"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.5",
+    "@types/node": "^24.10.1",
+    "@types/nodemailer": "^8.0.2",
+    "@types/sql.js": "^1.4.9",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}

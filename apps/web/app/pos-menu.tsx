@@ -1,0 +1,121 @@
+'use client';
+
+import React from 'react';
+import { workspaceRequest } from './workspace-data';
+import { PosWorkspace, type PosCatalog } from './pos-workspace';
+
+export function PosMenu() {
+  const [catalog, setCatalog] = React.useState<PosCatalog | null>(null);
+  const [branch, setBranch] = React.useState('');
+  const [revision, setRevision] = React.useState(0);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState('');
+  const [initialOrder, setInitialOrder] = React.useState('');
+  const [ready, setReady] = React.useState(false);
+
+  React.useEffect(() => {
+    const query = new URLSearchParams(window.location.search);
+    setInitialOrder(query.get('orderId') ?? '');
+    setBranch(query.get('branchId') ?? '');
+    setReady(true);
+  }, []);
+
+  React.useEffect(() => {
+    if (!ready) return;
+    let current = true;
+    setLoading(true);
+    setError('');
+    void (async () => {
+      const data = await workspaceRequest(
+        'management/workspace/catalog' + (branch ? '?branchId=' + encodeURIComponent(branch) : ''),
+      );
+      let bootstrap = null;
+      if (data.posContextAvailable) {
+        try {
+          bootstrap = await workspaceRequest('pos/bootstrap');
+        } catch (cause) {
+          if (current)
+            setError(cause instanceof Error ? cause.message : 'Could not load the POS session.');
+        }
+      }
+      if (!current) return;
+      const products =
+        bootstrap?.products ??
+        (data.rows ?? []).map((row: Record<string, unknown>) => ({
+          id: String(row.id),
+          categoryId: row.category_id == null ? null : String(row.category_id),
+          categoryName: String(row.category_name ?? 'Uncategorized'),
+          code: String(row.code ?? ''),
+          name: String(row.variant_name ?? ''),
+          productName: String(row.product_name ?? ''),
+          priceMinor: String(row.price_minor ?? '0'),
+          available: typeof row.available === 'boolean' ? row.available : null,
+        }));
+      setCatalog({
+        products,
+        tables: (data.tables ?? []).map((row: Record<string, unknown>) => ({
+          id: String(row.id),
+          code: String(row.code),
+          capacity: Number(row.capacity),
+          occupied: Number(row.occupied) === 1,
+        })),
+        taxRates: (data.taxRates ?? []).map((row: Record<string, unknown>) => ({
+          id: String(row.id),
+          name: String(row.name),
+          rateBasisPoints: Number(row.rate_basis_points),
+        })),
+        branches: data.branches ?? [],
+        branchId: data.branchId ?? '',
+        currency: String(data.currency ?? 'PKR'),
+        permissions: data.permissions ?? [],
+        canCheckout: Boolean(data.branchId),
+        checkoutLocationCount:
+          typeof data.checkoutLocationCount === 'number' ? data.checkoutLocationCount : null,
+        devicePosAvailable: Boolean(bootstrap),
+        checkoutActorId: String(data.checkoutActorId ?? ''),
+        drafts: bootstrap?.drafts ?? data.drafts ?? [],
+        kitchenPrintJobs: bootstrap?.kitchenPrintJobs ?? [],
+      });
+    })()
+      .catch((cause: unknown) => {
+        if (current) setError(cause instanceof Error ? cause.message : 'Could not load the menu.');
+      })
+      .finally(() => {
+        if (current) setLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [branch, revision, ready]);
+
+  const refresh = () => setRevision((value) => value + 1);
+  if (!catalog) {
+    return (
+      <main className="web-pos-loading">
+        {loading ? (
+          <p role="status">Loading menu…</p>
+        ) : (
+          <>
+            <p role="alert">{error}</p>
+            <button onClick={refresh}>Try again</button>
+          </>
+        )}
+      </main>
+    );
+  }
+  return (
+    <PosWorkspace
+      key={catalog.branchId}
+      catalog={catalog}
+      initialOrderId={initialOrder}
+      loading={loading}
+      error={error}
+      onRefresh={refresh}
+      onBranchChange={(id) => {
+        setInitialOrder('');
+        window.history.replaceState(null, '', '/areas/pos');
+        setBranch(id);
+      }}
+    />
+  );
+}

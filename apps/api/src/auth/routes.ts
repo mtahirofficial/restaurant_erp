@@ -162,6 +162,22 @@ async function issueSession(
 }
 const normalizeLogin = (value: string) => value.trim().toLowerCase();
 
+export function loginThrottleDetails(
+  lockedUntil: string | Date | null | undefined,
+  at: Date = now(),
+): { throttled: false } | { throttled: true; retryAfterSeconds: number; message: string } {
+  if (!lockedUntil) return { throttled: false };
+  const remainingMs = new Date(lockedUntil).getTime() - at.getTime();
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return { throttled: false };
+  const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const retryAfterMinutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+  return {
+    throttled: true,
+    retryAfterSeconds,
+    message: `Too many failed sign-in attempts. Please wait ${retryAfterMinutes} minute${retryAfterMinutes === 1 ? '' : 's'} and try again.`,
+  };
+}
+
 authRouter.post('/login', limiter, async (request, response, next) => {
   try {
     const { identifier, password, organizationCode, branchId, branchCode, deviceId } =
@@ -191,11 +207,11 @@ authRouter.post('/login', limiter, async (request, response, next) => {
       'SELECT locked_until FROM auth_login_attempts WHERE identifier_hash=? AND address_hash=?',
       [key, ipKey],
     );
-    if (
-      lockedRows[0]?.locked_until &&
-      new Date(lockedRows[0].locked_until).getTime() > at.getTime()
-    )
-      return sendError(response, 429, 'LOGIN_THROTTLED', 'Try again later');
+    const throttle = loginThrottleDetails(lockedRows[0]?.locked_until, at);
+    if (throttle.throttled) {
+      response.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return sendError(response, 429, 'LOGIN_THROTTLED', throttle.message);
+    }
     const [rows] = await getMysqlPool().query<RowDataPacket[]>(
       `SELECT u.id,u.organization_id,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
        FROM users u JOIN organizations o ON o.id=u.organization_id
@@ -215,7 +231,11 @@ authRouter.post('/login', limiter, async (request, response, next) => {
     ) {
       await getMysqlPool().query(
         `INSERT INTO auth_login_attempts(id,identifier_hash,address_hash,failed_count,window_started_at,locked_until,updated_at)
-        VALUES(?,?,?,1,?,NULL,?) ON DUPLICATE KEY UPDATE failed_count=IF(window_started_at < DATE_SUB(VALUES(updated_at),INTERVAL 15 MINUTE),1,failed_count+1),window_started_at=IF(window_started_at < DATE_SUB(VALUES(updated_at),INTERVAL 15 MINUTE),VALUES(window_started_at),window_started_at),locked_until=IF(failed_count>=5,DATE_ADD(VALUES(updated_at),INTERVAL 15 MINUTE),locked_until),updated_at=VALUES(updated_at)`,
+        VALUES(?,?,?,1,?,NULL,?) ON DUPLICATE KEY UPDATE
+          failed_count=IF(window_started_at < DATE_SUB(VALUES(updated_at),INTERVAL 15 MINUTE),1,failed_count+1),
+          locked_until=IF(window_started_at < DATE_SUB(VALUES(updated_at),INTERVAL 15 MINUTE),NULL,IF(failed_count>=5,DATE_ADD(VALUES(updated_at),INTERVAL 15 MINUTE),locked_until)),
+          window_started_at=IF(window_started_at < DATE_SUB(VALUES(updated_at),INTERVAL 15 MINUTE),VALUES(window_started_at),window_started_at),
+          updated_at=VALUES(updated_at)`,
         [uuid(), key, ipKey, at, at],
       );
       if (user) {

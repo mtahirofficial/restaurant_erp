@@ -33,6 +33,8 @@ function fixture() {
     CREATE TABLE tax_rates(id TEXT PRIMARY KEY,organization_id TEXT,name TEXT,rate_basis_points INTEGER);
     CREATE TABLE products(id TEXT PRIMARY KEY,organization_id TEXT,name TEXT,product_type TEXT,is_active INTEGER);
     CREATE TABLE product_variants(id TEXT PRIMARY KEY,organization_id TEXT,product_id TEXT,code TEXT,name TEXT,price_minor INTEGER,is_active INTEGER);
+    CREATE TABLE units(id TEXT PRIMARY KEY,organization_id TEXT,code TEXT,name TEXT);
+    CREATE TABLE ingredients(id TEXT PRIMARY KEY,organization_id TEXT,base_unit_id TEXT);
     CREATE TABLE recipes(id TEXT PRIMARY KEY,organization_id TEXT,product_variant_id TEXT,yield_quantity TEXT,status TEXT,effective_at TEXT,version INTEGER);
     CREATE TABLE recipe_items(id TEXT PRIMARY KEY,organization_id TEXT,recipe_id TEXT,ingredient_id TEXT,quantity TEXT);
     CREATE TABLE inventory_balances(organization_id TEXT,location_id TEXT,ingredient_id TEXT,quantity TEXT,updated_at TEXT,
@@ -99,6 +101,8 @@ function fixture() {
     78000,
     1,
   );
+  db.prepare('INSERT OR IGNORE INTO units VALUES(?,?,?,?)').run(id(99), org, 'kg', 'Kilogram');
+  db.prepare('INSERT OR IGNORE INTO ingredients VALUES(?,?,?)').run(ingredient, org, id(99));
   db.prepare('INSERT INTO recipes VALUES(?,?,?,?,?,?,?)').run(
     recipe,
     org,
@@ -141,6 +145,7 @@ function fixture() {
     },
     release() {},
     async query(sql: string, args: unknown[] = []) {
+      if (/INFORMATION_SCHEMA\.(COLUMNS|TABLES)/i.test(sql)) return [[], []];
       const statement = sql.replace(/\s+FOR UPDATE\s*$/i, '');
       const values = args.map((value) =>
         value instanceof Date ? value.toISOString() : value,
@@ -517,6 +522,8 @@ test('shared ingredients are checked against the combined quantity before any de
       78000,
       1,
     );
+    db.prepare('INSERT OR IGNORE INTO units VALUES(?,?,?,?)').run(id(99), org, 'kg', 'Kilogram');
+    db.prepare('INSERT OR IGNORE INTO ingredients VALUES(?,?,?)').run(ingredient, org, id(99));
     db.prepare('INSERT INTO recipes VALUES(?,?,?,?,?,?,?)').run(
       id(21),
       org,

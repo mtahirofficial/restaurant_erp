@@ -6,6 +6,7 @@ import {
 } from '@restaurant/business-logic';
 import type { CustomerInvoiceSnapshot, KitchenTicketSnapshot } from '@restaurant/business-logic';
 import type { OfflineGrant } from '../auth';
+import type { DraftInput } from './repository';
 import { createRecordId } from './runtime-id';
 
 const id = createRecordId;
@@ -281,6 +282,44 @@ export async function createKitchenPrintJob(
     html: buildKitchenTicketHtml(ticket),
     selectedPrinter: printer.os_printer_name,
     ticket,
+  };
+}
+
+/** Builds a kitchen ticket directly from the active draft without requiring delivery/customer address fields. */
+export async function buildDraftKitchenTicketSnapshot(
+  grant: OfflineGrant,
+  input: DraftInput,
+  itemId: string,
+): Promise<KitchenTicketSnapshot> {
+  authorize(grant, 'printing.kitchen');
+  const item = input.lines.find((line) => line.id === itemId);
+  if (!item) throw new Error('Order item was not found on the current ticket.');
+  const context = await branchSettings(grant);
+  let tableCode: string | null = null;
+  if (input.orderType === 'dine_in' && input.tableId) {
+    const db = await initializeLocalDatabase();
+    const tables = await db.select<{ table_code: string }[]>(
+      'SELECT table_code FROM dining_tables WHERE organization_id=? AND branch_id=? AND id=? LIMIT 1',
+      [grant.organizationId, grant.branchId, input.tableId],
+    );
+    tableCode = tables[0]?.table_code ?? null;
+  }
+  return {
+    restaurantName: context.restaurant_name,
+    branchName: context.branch_name,
+    branchAddress: context.address,
+    branchPhone: context.phone,
+    orderNumber: input.orderNumber ?? 'DRAFT',
+    orderType: input.orderType,
+    tableCode,
+    productName: item.productName,
+    variantName: item.variantName,
+    quantity: item.quantity,
+    notes: item.notes.trim() || null,
+    modifiers: item.modifiers.map((modifier) => ({ name: modifier.name })),
+    ticketReference: id(),
+    printedAt: now(),
+    paperWidthMm: 80,
   };
 }
 

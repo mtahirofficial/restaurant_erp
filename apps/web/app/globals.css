@@ -430,6 +430,51 @@ svg {
   padding: 10px;
   width: 100%;
 }
+.auth-card .password-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.auth-card .password-field input {
+  width: 100%;
+  padding-right: 44px;
+}
+.auth-card .password-field input::-ms-reveal,
+.auth-card .password-field input::-ms-clear {
+  display: none;
+}
+.auth-card .password-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  margin-top: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #6f7972;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+.auth-card .password-toggle:hover {
+  background: #f0f3f0;
+  color: var(--green);
+}
+.auth-card .password-toggle:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+  color: var(--green);
+}
+.auth-card .password-toggle svg {
+  width: 18px;
+  height: 18px;
+}
 .auth-card button {
   width: 100%;
   margin-top: 8px;

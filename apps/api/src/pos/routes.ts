@@ -1,7 +1,6 @@
 import { Router, type Request } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
 import {
-  calculatePosTotals,
   matchesInventoryUnit,
   parseScaledDecimal,
   STANDARD_INVENTORY_UNITS,
@@ -13,11 +12,13 @@ import {
   requirePermission,
   sendError,
 } from '../auth/middleware.js';
+import { csrfGuard } from '../auth/routes.js';
 import { getMysqlPool } from '../db/mysql.js';
 import { adjustMysqlStock, consumeMysqlSaleIngredients } from '../db/mysql-inventory.js';
 import { uuid } from '../auth/security.js';
 import { loadPosRequirements, isPosProductAvailable } from './catalog-availability.js';
 import { loadPosDraft } from './load-draft.js';
+import { PosDraftError, savePosDraft } from './save-draft.js';
 import { webCheckoutRouter } from './web-checkout-routes.js';
 
 export const posRouter = Router();
@@ -395,6 +396,14 @@ posRouter.post(
           );
           const order = orderRows[0];
           if (!order) throw new Error('Draft order is unavailable to this POS device');
+          if (
+            String(order.order_type) === 'delivery' &&
+            (!String(order.delivery_recipient_name ?? '').trim() ||
+              !String(order.customer_phone_snapshot ?? '').trim() ||
+              !String(order.delivery_address_snapshot ?? '').trim())
+          ) {
+            throw new Error('DELIVERY_DETAILS_REQUIRED');
+          }
           const validated = validatePosPayments(BigInt(String(order.total_minor)), payments);
           const [itemRows] = await connection.query<RowDataPacket[]>(
             `SELECT id,product_variant_id,quantity,unit_price_minor,line_total_minor,product_name_snapshot,
@@ -553,6 +562,13 @@ posRouter.post(
       } catch {
         // Preserve the original checkout error if idempotency lookup is unavailable.
       }
+      if (error instanceof Error && error.message === 'DELIVERY_DETAILS_REQUIRED')
+        return sendError(
+          response,
+          400,
+          'DELIVERY_DETAILS_REQUIRED',
+          'Delivery requires recipient, phone and address before finalizing and issuing an invoice.',
+        );
       if (error instanceof Error && error.message.startsWith('INSUFFICIENT_STOCK:')) {
         const ingredientId = error.message.slice('INSUFFICIENT_STOCK:'.length);
         const [rows] = await getMysqlPool().query<RowDataPacket[]>(
@@ -799,301 +815,66 @@ posRouter.put(
 
 posRouter.post(
   '/drafts',
+  csrfGuard,
   authenticate,
   requirePermission('pos.order.create'),
   async (request, response, next) => {
-    const connection = await getMysqlPool().getConnection();
     try {
-      const { auth, branchCode } = await assertPosScope(request);
-      const body = request.body as Record<string, unknown>;
-      const orderType = body.orderType;
-      if (!['dine_in', 'takeaway', 'delivery'].includes(String(orderType)))
-        return sendError(
-          response,
-          400,
-          'ORDER_TYPE_INVALID',
-          'Select dine-in, takeaway or delivery',
+      const auth = request.auth!;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const webBranchRequested =
+        typeof body.branchId === 'string' && body.branchId.trim().length > 0;
+      let scope: Parameters<typeof savePosDraft>[1];
+      if (webBranchRequested || !auth.device) {
+        const branchId =
+          typeof body.branchId === 'string' && /^[a-f\d-]{36}$/i.test(body.branchId)
+            ? body.branchId
+            : auth.branch && /^[a-f\d-]{36}$/i.test(auth.branch)
+              ? auth.branch
+              : '';
+        if (!branchId)
+          return sendError(response, 400, 'BRANCH_REQUIRED', 'Select an authorized branch.');
+        if (!(await assertBranchAccess(auth, branchId)))
+          return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+        const [branches] = await getMysqlPool().query<RowDataPacket[]>(
+          "SELECT code FROM branches WHERE organization_id=? AND id=? AND status='active'",
+          [auth.org, branchId],
         );
-      const orderId = body.orderId ? requestId(body.orderId, 'Order ID') : uuid();
-      const customerId = body.customerId == null ? null : requestId(body.customerId, 'Customer ID');
-      const tableId = body.tableId == null ? null : requestId(body.tableId, 'Table ID');
-      const deliveryFeeMinor = minorValue(body.deliveryFeeMinor, 'Delivery fee');
-      const discountMinor = minorValue(body.discountMinor, 'Discount');
-      if (discountMinor > 0n && !auth.permissions.includes('pos.discount.apply'))
-        return sendError(response, 403, 'FORBIDDEN', 'Discount permission is required');
-      if (!Array.isArray(body.items) || body.items.length < 1 || body.items.length > 100)
-        return sendError(
-          response,
-          400,
-          'ORDER_ITEMS_INVALID',
-          'An order must contain 1 to 100 items',
-        );
-      if (orderType === 'dine_in' && !tableId)
-        return sendError(response, 400, 'TABLE_REQUIRED', 'Select a dining table');
-      const deliveryRecipient =
-        typeof body.deliveryRecipient === 'string' ? body.deliveryRecipient.trim() : '';
-      const deliveryPhone = typeof body.deliveryPhone === 'string' ? body.deliveryPhone.trim() : '';
-      const deliveryAddress =
-        typeof body.deliveryAddress === 'string' ? body.deliveryAddress.trim() : '';
-      if (orderType === 'delivery' && (!deliveryRecipient || !deliveryPhone || !deliveryAddress))
-        return sendError(
-          response,
-          400,
-          'DELIVERY_DETAILS_REQUIRED',
-          'Delivery requires recipient, phone and address',
-        );
-      const items = body.items.map((raw) => {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-          throw new TypeError('Invalid order item');
-        const row = raw as Record<string, unknown>;
-        if (Array.isArray(row.modifiers) && row.modifiers.length)
-          throw new TypeError('Cloud POS modifiers are not configured for this organization');
-        if (
-          typeof row.quantity !== 'number' ||
-          !Number.isSafeInteger(row.quantity) ||
-          row.quantity < 1
-        )
-          throw new TypeError('Item quantity must be a positive whole number');
-        return {
-          id: requestId(row.id, 'Order item ID'),
-          variantId: requestId(row.variantId, 'Product variant ID'),
-          quantity: row.quantity,
-          submittedPrice: minorValue(row.unitPriceMinor, 'Unit price'),
-          taxRateName:
-            typeof row.taxRateName === 'string' && row.taxRateName ? row.taxRateName : null,
-          taxRateBasisPoints: row.taxRateBasisPoints,
-          notes: typeof row.notes === 'string' ? row.notes.trim().slice(0, 2000) : '',
+        if (!branches[0])
+          return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+        scope = {
+          organizationId: auth.org,
+          branchId,
+          branchCode: String(branches[0].code),
+          userId: auth.sub,
+          permissions: auth.permissions,
+          deviceId: auth.device && auth.branch === branchId ? auth.device : null,
+          strictDevice: false,
+          source: 'web',
         };
-      });
-      const uniqueVariants = new Set(items.map((item) => item.variantId));
-      if (uniqueVariants.size !== items.length)
-        return sendError(
-          response,
-          400,
-          'DUPLICATE_ORDER_LINES',
-          'Combine duplicate product lines before saving',
-        );
-
-      await connection.beginTransaction();
-      await connection.query(
-        'SELECT id FROM branches WHERE organization_id=? AND id=? FOR UPDATE',
-        [auth.org, auth.branch],
-      );
-      const [existingRows] = await connection.query<RowDataPacket[]>(
-        `SELECT status,order_number FROM orders WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? FOR UPDATE`,
-        [auth.org, auth.branch, auth.device, orderId],
-      );
-      const existing = existingRows[0];
-      if (existing && existing.status !== 'draft')
-        throw new Error('Only a draft order can be changed');
-      if (customerId) {
-        const [rows] = await connection.query<RowDataPacket[]>(
-          'SELECT id,name,phone FROM customers WHERE organization_id=? AND id=?',
-          [auth.org, customerId],
-        );
-        if (!rows[0]) throw new Error('Customer does not belong to this organization');
-      }
-      if (tableId) {
-        const [rows] = await connection.query<RowDataPacket[]>(
-          "SELECT id FROM dining_tables WHERE organization_id=? AND branch_id=? AND id=? AND status='active'",
-          [auth.org, auth.branch, tableId],
-        );
-        if (!rows[0]) throw new Error('Dining table is not active in this branch');
-      }
-      const placeholders = items.map(() => '?').join(',');
-      const [variantRows] = await connection.query<RowDataPacket[]>(
-        `SELECT v.id,v.code,v.name,v.price_minor,p.name product_name,p.product_type
-       FROM product_variants v JOIN products p ON p.organization_id=v.organization_id AND p.id=v.product_id
-       WHERE v.organization_id=? AND v.is_active=1 AND p.is_active=1 AND v.id IN (${placeholders}) FOR UPDATE`,
-        [auth.org, ...items.map((item) => item.variantId)],
-      );
-      const variants = new Map(
-        (variantRows as Array<Record<string, unknown>>).map((row) => [String(row.id), row]),
-      );
-      if (variants.size !== items.length) throw new Error('One or more products are unavailable');
-      const pricedItems = [] as Array<
-        (typeof items)[number] & {
-          productName: string;
-          variantName: string;
-          code: string;
-          price: bigint;
-          taxBps: number;
-        }
-      >;
-      for (const item of items) {
-        const product = variants.get(item.variantId)!;
-        const price = BigInt(String(product.price_minor));
-        if (price !== item.submittedPrice)
-          throw new Error('A product price changed. Refresh the menu and try again.');
-        let taxBps = 0;
-        if (item.taxRateName) {
-          const [taxRows] = await connection.query<RowDataPacket[]>(
-            'SELECT rate_basis_points FROM tax_rates WHERE organization_id=? AND name=?',
-            [auth.org, item.taxRateName],
-          );
-          if (!taxRows[0] || Number(taxRows[0].rate_basis_points) !== item.taxRateBasisPoints)
-            throw new Error('Selected tax rate is no longer valid');
-          taxBps = Number(taxRows[0].rate_basis_points);
-        } else if (item.taxRateBasisPoints !== 0) throw new Error('Tax rate is not configured');
-        pricedItems.push({
-          ...item,
-          productName: String(product.product_name),
-          variantName: String(product.name),
-          code: String(product.code),
-          price,
-          taxBps,
-        });
-      }
-      const totals = calculatePosTotals(
-        pricedItems.map((item) => ({
-          id: item.id,
-          quantity: item.quantity,
-          unitPriceMinor: item.price,
-          taxRateBasisPoints: item.taxBps,
-          notes: item.notes,
-        })),
-        discountMinor,
-        deliveryFeeMinor,
-      );
-      const at = apiNow();
-      const orderNumber = existing
-        ? String(existing.order_number)
-        : (() => {
-            const stamp = at.toISOString().slice(2, 10).replaceAll('-', '');
-            return `${branchCode}-${stamp}-${orderId.slice(0, 8).toUpperCase()}`;
-          })();
-      const customerSnapshot = customerId
-        ? ((
-            await connection.query<RowDataPacket[]>(
-              'SELECT name,phone FROM customers WHERE organization_id=? AND id=?',
-              [auth.org, customerId],
-            )
-          )[0][0] as RowDataPacket)
-        : undefined;
-      if (existing) {
-        await connection.query(
-          `UPDATE orders SET order_type=?,customer_id=?,dining_table_id=?,customer_name_snapshot=?,customer_phone_snapshot=?,delivery_address_snapshot=?,delivery_recipient_name=?,delivery_fee_minor=?,discount_minor=?,subtotal_minor=?,tax_minor=?,total_minor=?,updated_at=? WHERE id=? AND organization_id=? AND branch_id=? AND device_id=? AND status='draft'`,
-          [
-            orderType,
-            customerId,
-            orderType === 'dine_in' ? tableId : null,
-            customerSnapshot?.name ?? null,
-            orderType === 'delivery' ? deliveryPhone : (customerSnapshot?.phone ?? null),
-            orderType === 'delivery' ? deliveryAddress : null,
-            orderType === 'delivery' ? deliveryRecipient : null,
-            safeMinor(deliveryFeeMinor),
-            safeMinor(discountMinor),
-            safeMinor(totals.subtotalMinor),
-            safeMinor(totals.taxMinor),
-            safeMinor(totals.totalMinor),
-            at,
-            orderId,
-            auth.org,
-            auth.branch,
-            auth.device,
-          ],
-        );
-        await connection.query('DELETE FROM order_items WHERE organization_id=? AND order_id=?', [
-          auth.org,
-          orderId,
-        ]);
       } else {
-        await connection.query(
-          `INSERT INTO orders(id,organization_id,branch_id,device_id,order_number,order_type,status,customer_id,dining_table_id,
-         subtotal_minor,tax_minor,total_minor,idempotency_key,customer_name_snapshot,customer_phone_snapshot,delivery_address_snapshot,
-         delivery_recipient_name,delivery_fee_minor,discount_minor,payment_status,created_by,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?,?,?,?,'unpaid',?,?,?)`,
-          [
-            orderId,
-            auth.org,
-            auth.branch,
-            auth.device,
-            orderNumber,
-            orderType,
-            customerId,
-            orderType === 'dine_in' ? tableId : null,
-            safeMinor(totals.subtotalMinor),
-            safeMinor(totals.taxMinor),
-            safeMinor(totals.totalMinor),
-            orderId,
-            customerSnapshot?.name ?? null,
-            orderType === 'delivery' ? deliveryPhone : (customerSnapshot?.phone ?? null),
-            orderType === 'delivery' ? deliveryAddress : null,
-            orderType === 'delivery' ? deliveryRecipient : null,
-            safeMinor(deliveryFeeMinor),
-            safeMinor(discountMinor),
-            auth.sub,
-            at,
-            at,
-          ],
-        );
+        const posScope = await assertPosScope(request);
+        scope = {
+          organizationId: posScope.auth.org,
+          branchId: posScope.auth.branch!,
+          branchCode: posScope.branchCode,
+          userId: posScope.auth.sub,
+          permissions: posScope.auth.permissions,
+          deviceId: posScope.auth.device!,
+          strictDevice: true,
+          source: 'device',
+        };
       }
-      for (const line of totals.lines) {
-        const item = pricedItems.find((entry) => entry.id === line.id)!;
-        await connection.query(
-          `INSERT INTO order_items(id,organization_id,order_id,product_variant_id,quantity,unit_price_minor,line_total_minor,
-         product_name_snapshot,variant_name_snapshot,sku_snapshot,notes,line_discount_minor,tax_minor,tax_rate_basis_points,tax_rate_name_snapshot,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            line.id,
-            auth.org,
-            orderId,
-            item.variantId,
-            item.quantity,
-            safeMinor(item.price),
-            safeMinor(line.totalMinor),
-            item.productName,
-            item.variantName,
-            item.code,
-            item.notes || null,
-            safeMinor(line.discountMinor),
-            safeMinor(line.taxMinor),
-            item.taxBps,
-            item.taxRateName,
-            at,
-            at,
-          ],
-        );
-      }
-      if (orderType === 'delivery') {
-        const deliveryId = uuid();
-        await connection.query(
-          `INSERT INTO delivery_details(id,organization_id,order_id,address,recipient_name,recipient_phone,delivery_fee_minor,status,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,'pending',?,?) ON DUPLICATE KEY UPDATE address=VALUES(address),recipient_name=VALUES(recipient_name),recipient_phone=VALUES(recipient_phone),delivery_fee_minor=VALUES(delivery_fee_minor),updated_at=VALUES(updated_at)`,
-          [
-            deliveryId,
-            auth.org,
-            orderId,
-            deliveryAddress,
-            deliveryRecipient,
-            deliveryPhone,
-            safeMinor(deliveryFeeMinor),
-            at,
-            at,
-          ],
-        );
-      }
-      await connection.commit();
-      response.json({
-        orderId,
-        orderNumber,
-        savedAt: at.toISOString(),
-        totals: {
-          subtotalMinor: safeMinor(totals.subtotalMinor),
-          discountMinor: safeMinor(totals.discountMinor),
-          taxMinor: safeMinor(totals.taxMinor),
-          totalMinor: safeMinor(totals.totalMinor),
-        },
-      });
+      const result = await savePosDraft(getMysqlPool(), scope, request.body);
+      return response.json(result);
     } catch (error) {
-      await connection.rollback();
+      if (error instanceof PosDraftError)
+        return sendError(response, error.status, error.code, error.message);
       if (error instanceof TypeError || error instanceof RangeError)
         return sendError(response, 400, 'ORDER_VALIDATION', error.message);
       if (error instanceof Error && /access denied|permission/i.test(error.message))
         return sendError(response, 403, 'BRANCH_DENIED', error.message);
       return next(error);
-    } finally {
-      connection.release();
     }
   },
 );

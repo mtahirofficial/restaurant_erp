@@ -7,6 +7,7 @@ import {
 } from '@restaurant/business-logic';
 import { uuid } from '../auth/security.js';
 import { consumeMysqlSaleIngredients } from '../db/mysql-inventory.js';
+import { publishWebSyncEvent, webOriginDeviceId } from '../sync/web-publish.js';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -492,7 +493,7 @@ export async function checkoutWebPos(
     await consumeMysqlSaleIngredients(
       pool,
       { organizationId: org, branchId: branch, locationId, orderId },
-      async (tx, issuedAt) => {
+      async (tx, issuedAt, committedInventory) => {
         const [branding] = await rows(
           tx,
           `SELECT org.currency_code,b.name branch_name,u.display_name cashier_name,
@@ -659,6 +660,201 @@ export async function checkoutWebPos(
            VALUES(?,?,?,'pos.order.complete','order',?,'{"source":"web_checkout"}',?,?,?)`,
           [uuid(), org, actor.userId, orderId, issuedAt, issuedAt, issuedAt],
         );
+
+        const originDeviceId = webOriginDeviceId(org, branch);
+        const occurredIso = issuedAt.toISOString();
+        const finalizedEventId = uuid();
+        const invoiceEventId = uuid();
+        const completedEventId = uuid();
+        const syncItems = totals.lines.map((line) => {
+          const item = priced.find((entry) => entry.id === line.id)!;
+          const saved = draftItems.get(item.variantId);
+          return {
+            id: line.id,
+            productVariantId: item.variantId,
+            skuSnapshot: String(item.product.code),
+            productNameSnapshot: String(item.product.product_name),
+            variantNameSnapshot: String(item.product.name),
+            quantity: item.quantity,
+            unitPriceMinor: safeMinor(item.unitPriceMinor),
+            lineTotalMinor: safeMinor(
+              saved ? BigInt(String(saved.line_total_minor)) : line.totalMinor,
+            ),
+            discountMinor: safeMinor(
+              saved ? BigInt(String(saved.line_discount_minor)) : line.discountMinor,
+            ),
+            taxMinor: safeMinor(saved ? BigInt(String(saved.tax_minor)) : line.taxMinor),
+            taxRateBasisPoints: item.taxRateBasisPoints,
+            taxRateNameSnapshot: tax?.name ?? null,
+            notes: item.notes || null,
+            modifiers: [],
+          };
+        });
+        const syncPayments = paymentSnapshots.map((p) => ({
+          id: p.id,
+          amountMinor: safeMinor(BigInt(p.amountMinor)),
+          method: p.method,
+          status: 'paid',
+          paidAt: p.paidAt,
+          tenderedMinor: safeMinor(BigInt(p.tenderedMinor)),
+          changeMinor: safeMinor(BigInt(p.changeMinor)),
+        }));
+        const customerNameSnap = draft
+          ? draft.customer_name_snapshot == null
+            ? null
+            : String(draft.customer_name_snapshot)
+          : (customer?.name ?? null);
+        const customerPhoneSnap = draft
+          ? draft.customer_phone_snapshot == null
+            ? null
+            : String(draft.customer_phone_snapshot)
+          : input.orderType === 'delivery'
+            ? input.deliveryPhone
+            : (customer?.phone ?? null);
+        const deliveryAddrSnap = input.orderType === 'delivery' ? input.deliveryAddress : null;
+
+        await publishWebSyncEvent(tx, {
+          id: finalizedEventId,
+          organizationId: org,
+          branchId: branch,
+          actorUserId: actor.userId,
+          eventType: 'order.finalized',
+          aggregateType: 'order',
+          aggregateId: orderId,
+          occurredAt: issuedAt,
+          payload: {
+            contractVersion: 2,
+            organizationId: org,
+            branchId: branch,
+            deviceId: originDeviceId,
+            sourceTransactionId: orderId,
+            eventId: finalizedEventId,
+            idempotencyKey: finalizedEventId,
+            finalizedAt: occurredIso,
+            orderNumber,
+            orderType: input.orderType,
+            customerId: input.customerId,
+            tableId: input.tableId,
+            stockLocationId: locationId,
+            createdBy: actor.userId,
+            actorUserId: actor.userId,
+            paymentStatus: 'paid',
+            customerNameSnapshot: customerNameSnap,
+            customerPhoneSnapshot: customerPhoneSnap,
+            deliveryAddressSnapshot: deliveryAddrSnap,
+            subtotalMinor: safeMinor(totals.subtotalMinor),
+            discountMinor: safeMinor(totals.discountMinor),
+            taxMinor: safeMinor(totals.taxMinor),
+            deliveryFeeMinor: safeMinor(totals.deliveryFeeMinor),
+            serviceChargeMinor: 0,
+            totalMinor: safeMinor(totals.totalMinor),
+            currencyCode: String(branding.currency_code),
+            ...(input.orderType === 'delivery'
+              ? {
+                  delivery: {
+                    address: input.deliveryAddress,
+                    recipientName: input.deliveryRecipient,
+                    recipientPhone: input.deliveryPhone,
+                    deliveryFeeMinor: input.deliveryFeeMinor,
+                    status: 'pending',
+                  },
+                }
+              : {}),
+            items: syncItems,
+            payments: syncPayments,
+            recipeSnapshots: committedInventory.recipeSnapshots,
+            inventoryMovements: committedInventory.inventoryMovements,
+            inventoryResults: committedInventory.inventoryResults,
+            invoice: {
+              id: invoiceId,
+              invoiceNumber,
+              totalMinor: safeMinor(totals.totalMinor),
+              issuedAt: occurredIso,
+            },
+          },
+        });
+
+        await publishWebSyncEvent(tx, {
+          id: invoiceEventId,
+          organizationId: org,
+          branchId: branch,
+          actorUserId: actor.userId,
+          eventType: 'invoice.issued',
+          aggregateType: 'customer_invoice',
+          aggregateId: invoiceId,
+          occurredAt: issuedAt,
+          payload: {
+            contractVersion: 2,
+            organizationId: org,
+            branchId: branch,
+            deviceId: originDeviceId,
+            sourceTransactionId: orderId,
+            eventId: invoiceEventId,
+            idempotencyKey: invoiceEventId,
+            invoiceId,
+            invoiceNumber,
+            issuedAt: occurredIso,
+            totalMinor: safeMinor(totals.totalMinor),
+            dependsOnEventId: finalizedEventId,
+            order: {
+              id: orderId,
+              orderNumber,
+              orderType: input.orderType,
+              status: 'completed',
+              tableId: input.tableId,
+              tableCode: table?.table_code ?? null,
+              customerId: input.customerId,
+              customerNameSnapshot: customerNameSnap,
+              customerPhoneSnapshot: customerPhoneSnap,
+              deliveryAddressSnapshot: deliveryAddrSnap,
+              deliveryRecipientName:
+                input.orderType === 'delivery' ? input.deliveryRecipient : null,
+              currencyCode: String(branding.currency_code),
+              subtotalMinor: safeMinor(totals.subtotalMinor),
+              discountMinor: safeMinor(totals.discountMinor),
+              taxMinor: safeMinor(totals.taxMinor),
+              deliveryFeeMinor: safeMinor(totals.deliveryFeeMinor),
+              totalMinor: safeMinor(totals.totalMinor),
+              restaurantName: String(branding.restaurant_name),
+              branchName: String(branding.branch_name),
+              branchAddress: branding.branch_address ?? null,
+              branchPhone: branding.branch_phone ?? null,
+              cashierName: String(branding.cashier_name),
+              footer: branding.invoice_footer ?? null,
+            },
+            items: syncItems,
+            payments: syncPayments,
+          },
+        });
+
+        await publishWebSyncEvent(tx, {
+          id: completedEventId,
+          organizationId: org,
+          branchId: branch,
+          actorUserId: actor.userId,
+          eventType: 'order.completed',
+          aggregateType: 'order',
+          aggregateId: orderId,
+          occurredAt: issuedAt,
+          payload: {
+            contractVersion: 2,
+            organizationId: org,
+            branchId: branch,
+            deviceId: originDeviceId,
+            sourceTransactionId: orderId,
+            eventId: completedEventId,
+            idempotencyKey: completedEventId,
+            occurredAt: occurredIso,
+            orderId,
+            orderNumber,
+            previousStatus: 'finalized',
+            status: 'completed',
+            actorUserId: actor.userId,
+            auditId: uuid(),
+            dependsOnEventId: finalizedEventId,
+          },
+        });
+
         result = {
           orderId,
           orderNumber,

@@ -21,7 +21,34 @@ export function csrfToken() {
   );
 }
 
-export async function workspaceRequest(path: string, method = 'GET', body?: unknown) {
+let refreshInFlight: Promise<boolean> | null = null;
+
+/** Attempts a single deduplicated session refresh using the CSRF cookie. */
+export async function tryRefreshSession(): Promise<boolean> {
+  const token = csrfToken();
+  if (!token) return false;
+  if (!refreshInFlight) {
+    const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+    refreshInFlight = fetch(`${api}/api/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'x-csrf-token': token },
+    })
+      .then((response) => response.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
+export async function workspaceRequest(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+  allowRefresh = true,
+) {
   const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
   const response = await fetch(`${api}/api/${path}`, {
     method,
@@ -32,8 +59,12 @@ export async function workspaceRequest(path: string, method = 'GET', body?: unkn
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  if (response.status === 401 && allowRefresh && csrfToken()) {
+    const refreshed = await tryRefreshSession();
+    if (refreshed) return workspaceRequest(path, method, body, false);
+  }
   if (response.status === 204) return {};
-  const result = await response.json();
+  const result = await response.json().catch(() => ({}));
   if (!response.ok)
     throw new WorkspaceRequestError(
       result.error?.message ?? 'Request failed.',

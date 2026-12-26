@@ -3,6 +3,7 @@ import type { RowDataPacket } from 'mysql2';
 import { assertBranchAccess, requirePermission, sendError } from '../auth/middleware.js';
 import { uuid } from '../auth/security.js';
 import { getMysqlPool } from '../db/mysql.js';
+import { publishWebSyncEvent, webOriginDeviceId } from '../sync/web-publish.js';
 
 export const printingSettingsRouter = Router();
 
@@ -151,10 +152,11 @@ async function savePrinter(req: Request, res: Response, next: NextFunction) {
           auth.sub,
         ],
       );
+    const auditId = uuid();
     await connection.query(
       'INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
       [
-        uuid(),
+        auditId,
         auth.org,
         auth.sub,
         'printer.configured',
@@ -166,6 +168,35 @@ async function savePrinter(req: Request, res: Response, next: NextFunction) {
         at,
       ],
     );
+    const eventId = uuid();
+    await publishWebSyncEvent(connection, {
+      id: eventId,
+      organizationId: auth.org,
+      branchId,
+      actorUserId: auth.sub,
+      eventType: 'printer.configured',
+      aggregateType: 'printer_device',
+      aggregateId: id,
+      occurredAt: at,
+      payload: {
+        contractVersion: 2,
+        organizationId: auth.org,
+        branchId,
+        deviceId: webOriginDeviceId(auth.org, branchId),
+        sourceTransactionId: id,
+        eventId,
+        idempotencyKey: eventId,
+        occurredAt: at.toISOString(),
+        printerId: id,
+        label: name.trim(),
+        printerRole: role,
+        paperWidthMm,
+        isDefault: Boolean(isDefault && enabled),
+        status: enabled ? 'active' : 'inactive',
+        actorUserId: auth.sub,
+        auditId,
+      },
+    });
     await connection.commit();
     return res.json({ id });
   } catch (error) {

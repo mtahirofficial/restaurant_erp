@@ -13,6 +13,11 @@ import { getMysqlPool } from '../db/mysql.js';
 import { isPosProductAvailable, loadPosRequirements } from '../pos/catalog-availability.js';
 import { loadPosDraft } from '../pos/load-draft.js';
 import { printingSettingsRouter } from './printing-settings.js';
+import {
+  publishWebSyncEvent,
+  resolveWebEventBranchId,
+  webOriginDeviceId,
+} from '../sync/web-publish.js';
 
 export const managementRouter = Router();
 managementRouter.use(authenticate, csrfGuard);
@@ -90,7 +95,7 @@ managementRouter.get('/workspace/:area', async (req, res, next) => {
       const branchId =
         requested ||
         (auth.branch && allowed.includes(auth.branch) ? auth.branch : (allowed[0] ?? null));
-      const [[rows], [tables], [taxRates], [organizations], [locations], [drafts]] =
+      const [[rows], [tables], [taxRates], [organizations], [locations], [drafts], [printJobs]] =
         await Promise.all([
           pool.query<RowDataPacket[]>(
             `SELECT v.id,v.name variant_name,v.code,CAST(v.price_minor AS CHAR) price_minor,
@@ -126,6 +131,16 @@ managementRouter.get('/workspace/:area', async (req, res, next) => {
            ORDER BY updated_at DESC LIMIT 20`,
             [auth.org, branchId],
           ),
+          branchId &&
+          (auth.permissions.includes('printing.kitchen') ||
+            auth.permissions.includes('printing.history.view'))
+            ? pool.query<RowDataPacket[]>(
+                `SELECT j.id,j.order_item_id,j.status,j.created_at,j.error_details,j.attempt_count
+               FROM kitchen_print_jobs j WHERE j.organization_id=? AND j.branch_id=?
+               ORDER BY j.created_at DESC LIMIT 300`,
+                [auth.org, branchId],
+              )
+            : Promise.resolve([[] as RowDataPacket[], []]),
         ]);
       const requirements =
         locations.length === 1
@@ -141,6 +156,14 @@ managementRouter.get('/workspace/:area', async (req, res, next) => {
         tables,
         taxRates,
         drafts,
+        kitchenPrintJobs: printJobs.map((row) => ({
+          id: String(row.id),
+          order_item_id: row.order_item_id ? String(row.order_item_id) : '',
+          status: String(row.status),
+          created_at: row.created_at,
+          error_details: row.error_details ?? null,
+          attempt_count: Number(row.attempt_count ?? 0),
+        })),
         branches: branches.filter((b) => allowed.includes(String(b.id))),
         branchId: branchId ?? null,
         checkoutLocationCount: locations.length,
@@ -208,6 +231,9 @@ managementRouter.get('/workspace/:area', async (req, res, next) => {
   }
 });
 
+const validOrderId = (value: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+
 managementRouter.get(
   '/workspace/orders/:orderId',
   requirePermission('pos.access'),
@@ -218,6 +244,8 @@ managementRouter.get(
         return sendError(res, 403, 'BRANCH_DENIED', 'Branch is unavailable.');
       const pool = getMysqlPool();
       const orderId = String(req.params.orderId);
+      if (!validOrderId(orderId))
+        return sendError(res, 400, 'ORDER_ID_INVALID', 'Order ID must be a UUID.');
       const [rows] = await pool.query<RowDataPacket[]>(
         `SELECT o.status,o.payment_status,i.id invoice_id,i.invoice_number,i.invoice_snapshot
        FROM orders o LEFT JOIN customer_invoices i ON i.organization_id=o.organization_id
@@ -248,8 +276,6 @@ managementRouter.get(
         if (!saved) return sendError(res, 404, 'ORDER_NOT_FOUND', 'Order was not found.');
         return res.json({
           kind: 'order',
-          status: order.status,
-          paymentStatus: order.payment_status,
           ...saved,
         });
       }
@@ -275,11 +301,14 @@ managementRouter.get(
       const branchId = typeof req.query.branchId === 'string' ? req.query.branchId : '';
       if (!branchId || !(await assertBranchAccess(req.auth!, branchId)))
         return sendError(res, 403, 'BRANCH_DENIED', 'Branch is unavailable.');
+      const orderId = String(req.params.orderId);
+      if (!validOrderId(orderId))
+        return sendError(res, 400, 'ORDER_ID_INVALID', 'Order ID must be a UUID.');
       const draft = await loadPosDraft(getMysqlPool(), {
         organizationId: req.auth!.org,
         branchId,
         deviceId: null,
-        orderId: String(req.params.orderId),
+        orderId,
       });
       if (!draft) return sendError(res, 404, 'DRAFT_NOT_FOUND', 'Draft order was not found.');
       return res.json(draft);
@@ -313,10 +342,11 @@ managementRouter.post(
         'INSERT INTO ingredients(id,organization_id,code,name,base_unit_id,purchase_unit_id,is_active,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)',
         [id, req.auth!.org, code.toUpperCase(), name.trim(), unitId, unitId, at, at],
       );
+      const auditId = uuid();
       await connection.query(
         'INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
         [
-          uuid(),
+          auditId,
           req.auth!.org,
           req.auth!.sub,
           'ingredient.created',
@@ -328,6 +358,50 @@ managementRouter.post(
           at,
         ],
       );
+      const branchId = await resolveWebEventBranchId(connection, req.auth!.org, req.auth!.branch);
+      if (branchId) {
+        const eventId = uuid();
+        const atIso = at.toISOString();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: req.auth!.org,
+          branchId,
+          actorUserId: req.auth!.sub,
+          eventType: 'ingredient.created',
+          aggregateType: 'ingredient',
+          aggregateId: id,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: req.auth!.org,
+            branchId,
+            deviceId: webOriginDeviceId(req.auth!.org, branchId),
+            sourceTransactionId: id,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: atIso,
+            entityType: 'ingredient',
+            entityId: id,
+            operation: 'created',
+            actorUserId: req.auth!.sub,
+            auditId,
+            dependsOnEventIds: [],
+            snapshot: {
+              id,
+              code: code.toUpperCase(),
+              name: name.trim(),
+              baseUnitId: unitId,
+              purchaseUnitId: unitId,
+              description: null,
+              minimumStockScaled: 0,
+              reorderLevelScaled: 0,
+              active: true,
+              createdAt: atIso,
+              updatedAt: atIso,
+            },
+          },
+        });
+      }
       await connection.commit();
       return res.status(201).json({ id });
     } catch (error) {
@@ -353,19 +427,81 @@ managementRouter.post(
       (email !== null && (typeof email !== 'string' || email.length > 191))
     )
       return sendError(res, 400, 'INVALID_SUPPLIER', 'Enter a valid supplier name and code.');
+    const connection = await getMysqlPool().getConnection();
     try {
       const id = uuid(),
-        at = new Date();
-      await getMysqlPool().query(
+        auditId = uuid(),
+        at = new Date(),
+        normalizedCode = code.toUpperCase(),
+        trimmedName = name.trim();
+      await connection.beginTransaction();
+      await connection.query(
         "INSERT INTO suppliers(id,organization_id,code,name,phone,email,status,created_at,updated_at) VALUES(?,?,?,?,?,?,'active',?,?)",
-        [id, req.auth!.org, code.toUpperCase(), name.trim(), phone || null, email || null, at, at],
+        [id, req.auth!.org, normalizedCode, trimmedName, phone || null, email || null, at, at],
       );
-      await audit(req.auth!.org, req.auth!.sub, 'suppliers.created', 'supplier', id);
+      await connection.query(
+        'INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+        [
+          auditId,
+          req.auth!.org,
+          req.auth!.sub,
+          'suppliers.created',
+          'supplier',
+          id,
+          '{}',
+          at,
+          at,
+          at,
+        ],
+      );
+      const branchId = await resolveWebEventBranchId(connection, req.auth!.org, req.auth!.branch);
+      if (branchId) {
+        const eventId = uuid();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: req.auth!.org,
+          branchId,
+          actorUserId: req.auth!.sub,
+          eventType: 'supplier.saved',
+          aggregateType: 'supplier',
+          aggregateId: id,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: req.auth!.org,
+            branchId,
+            deviceId: webOriginDeviceId(req.auth!.org, branchId),
+            sourceTransactionId: id,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: at.toISOString(),
+            supplierId: id,
+            changeType: 'created',
+            code: normalizedCode,
+            name: trimmedName,
+            status: 'active',
+            category: null,
+            contactPerson: null,
+            phone: phone || null,
+            email: email || null,
+            address: null,
+            taxRegistration: null,
+            notes: null,
+            paymentTermsDays: 0,
+            actorUserId: req.auth!.sub,
+            auditId,
+          },
+        });
+      }
+      await connection.commit();
       return res.status(201).json({ id });
     } catch (error) {
+      await connection.rollback();
       if ((error as { code?: string }).code === 'ER_DUP_ENTRY')
         return sendError(res, 409, 'DUPLICATE_SUPPLIER', 'Supplier code already exists.');
       return next(error);
+    } finally {
+      connection.release();
     }
   },
 );
@@ -661,37 +797,50 @@ managementRouter.post('/recipes', requirePermission('recipes.create'), async (re
       [auth.org, variantId],
     );
     const version = Number(versions[0]!.version) + 1;
+    const recipeSyncItems: Array<{
+      id: string;
+      ingredientId: string;
+      baseUnitId: string;
+      quantityScaled: number;
+    }> = [];
     for (const item of items as { ingredientId: string; quantity: string }[]) {
       const [found] = await connection.query<RowDataPacket[]>(
-        'SELECT id FROM ingredients WHERE organization_id=? AND id=? AND is_active=1',
+        'SELECT id,base_unit_id FROM ingredients WHERE organization_id=? AND id=? AND is_active=1',
         [auth.org, item.ingredientId],
       );
       if (!found.length) {
         await connection.rollback();
         return sendError(res, 400, 'INVALID_INGREDIENT', 'An ingredient is unavailable');
       }
+      recipeSyncItems.push({
+        id: uuid(),
+        ingredientId: item.ingredientId,
+        baseUnitId: String(found[0]!.base_unit_id),
+        quantityScaled: Number(parseScaledDecimal(item.quantity)),
+      });
     }
     await connection.query(
       'INSERT INTO recipes(id,organization_id,product_variant_id,version,yield_quantity,effective_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
       [id, auth.org, variantId, version, '1', at, 'active', at, at],
     );
-    for (const item of items as { ingredientId: string; quantity: string }[])
+    for (const item of recipeSyncItems)
       await connection.query(
         'INSERT INTO recipe_items(id,organization_id,recipe_id,ingredient_id,quantity,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
         [
-          uuid(),
+          item.id,
           auth.org,
           id,
           item.ingredientId,
-          formatScaledDecimal(parseScaledDecimal(item.quantity)),
+          formatScaledDecimal(BigInt(item.quantityScaled)),
           at,
           at,
         ],
       );
+    const auditId = uuid();
     await connection.query(
       'INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
       [
-        uuid(),
+        auditId,
         auth.org,
         auth.sub,
         'recipes.created',
@@ -703,6 +852,46 @@ managementRouter.post('/recipes', requirePermission('recipes.create'), async (re
         at,
       ],
     );
+    const branchId = await resolveWebEventBranchId(connection, auth.org, auth.branch);
+    if (branchId) {
+      const eventId = uuid();
+      const atIso = at.toISOString();
+      await publishWebSyncEvent(connection, {
+        id: eventId,
+        organizationId: auth.org,
+        branchId,
+        actorUserId: auth.sub,
+        eventType: 'recipe.version.created',
+        aggregateType: 'recipe',
+        aggregateId: id,
+        occurredAt: at,
+        payload: {
+          contractVersion: 2,
+          organizationId: auth.org,
+          branchId,
+          deviceId: webOriginDeviceId(auth.org, branchId),
+          sourceTransactionId: id,
+          eventId,
+          idempotencyKey: eventId,
+          occurredAt: atIso,
+          entityType: 'recipe',
+          entityId: id,
+          operation: 'version_created',
+          actorUserId: auth.sub,
+          auditId,
+          dependsOnEventIds: [],
+          snapshot: {
+            id,
+            productVariantId: variantId,
+            version,
+            status: 'active',
+            yieldQuantityScaled: 1_000_000,
+            effectiveAt: atIso,
+            items: recipeSyncItems,
+          },
+        },
+      });
+    }
     await connection.commit();
     return res.status(201).json({ id, version });
   } catch (error) {

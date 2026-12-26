@@ -8,6 +8,7 @@ import {
   loadDraft,
   loadPaidOrderLocal,
   loadPosData,
+  OFFLINE_DELIVERY_KITCHEN_UNSAVED,
   searchCustomers,
   saveDraftOrder,
   updateCustomer,
@@ -29,6 +30,7 @@ import {
 import type { OfflineGrant } from '../auth';
 import { InventoryApp } from './InventoryApp';
 import {
+  buildDraftKitchenTicketSnapshot,
   createKitchenPrintJob,
   createInvoicePrintJob,
   loadCloudKitchenTicketSnapshot,
@@ -275,13 +277,14 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       return -1n;
     }
   }, [discount]);
-  const deliveryMinor = React.useMemo(() => {
+  const rawDeliveryMinor = React.useMemo(() => {
     try {
       return minorInput(deliveryFee);
     } catch {
       return -1n;
     }
   }, [deliveryFee]);
+  const deliveryMinor = orderType === 'delivery' ? rawDeliveryMinor : 0n;
   const totals = React.useMemo(() => {
     if (discountMinor < 0n || deliveryMinor < 0n || lines.length === 0) return null;
     try {
@@ -432,6 +435,23 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     };
   }
 
+  function changeOrderType(next: DraftInput['orderType']) {
+    if (viewingPaidOrder || next === orderType) return;
+    setOrderType(next);
+    if (next !== 'delivery') {
+      setDeliveryFee('');
+      setDeliveryRecipient('');
+      setDeliveryPhone('');
+      setDeliveryAddress('');
+    }
+    if (next !== 'dine_in') {
+      setTableId('');
+    }
+    autoSaveFailureSignatureRef.current = '';
+    setSavedAt(null);
+    setError('');
+  }
+
   function startNewOrder() {
     const hasUnsavedChanges =
       savedAt === null &&
@@ -472,12 +492,13 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     setLines([]);
     setPayments([]);
     setPaymentOpen(false);
+    autoSaveFailureSignatureRef.current = '';
     setSavedAt(null);
     setError('');
     setNotice('');
   }
 
-  async function saveDraft(quiet = false) {
+  async function saveDraft(quiet = false, options?: { purpose?: 'kitchen_print' }) {
     if (!canCreate)
       throw new Error('Your offline authorization does not include pos.order.create.');
     const signatureAtSave = draftSignatureRef.current;
@@ -487,7 +508,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       setNotice('');
     }
     try {
-      const result = await saveDraftOrder(grant, currentDraftInput(), accessToken);
+      const result = await saveDraftOrder(grant, currentDraftInput(), accessToken, options);
       setDraftId(result.orderId);
       setOrderNumber(result.orderNumber);
       if (draftSignatureRef.current === signatureAtSave) {
@@ -605,6 +626,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       setDeliveryFee('');
       setDeliveryAddress('');
       setDeliveryRecipient('');
+      setDeliveryPhone('');
       await refresh();
       if (invoice.alreadyFinalized) {
         invoiceWindow?.close();
@@ -656,7 +678,30 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     setBusy(true);
     setError('');
     try {
-      const saved = savedOrderId ? { orderId: savedOrderId } : await saveDraft();
+      let saved: { orderId: string };
+      try {
+        saved = savedOrderId
+          ? { orderId: savedOrderId }
+          : draftId && savedAt !== null
+            ? { orderId: draftId }
+            : await saveDraft(true, { purpose: 'kitchen_print' });
+      } catch (cause) {
+        if (cause instanceof Error && cause.message === OFFLINE_DELIVERY_KITCHEN_UNSAVED) {
+          const ticket = await buildDraftKitchenTicketSnapshot(grant, currentDraftInput(), itemId);
+          confirmKitchenReprint(itemId);
+          if (!printWindow) throw windowError ?? new Error('Print window could not be opened.');
+          await submitPrintDocument(
+            printWindow,
+            buildKitchenTicketHtml(ticket),
+            `Kitchen-${ticket.orderNumber}-${ticket.productName}`,
+          );
+          setNotice(
+            'Kitchen ticket opened in the Windows print dialog without requiring a customer address. This unsaved offline delivery print is not in app print history yet; add delivery details to save or invoice the order.',
+          );
+          return;
+        }
+        throw cause;
+      }
       if (data?.dataSource === 'cloud') {
         if (!accessToken) throw new Error('Sign in online again to print this kitchen item.');
         const ticket = await loadCloudKitchenTicketSnapshot(accessToken, saved.orderId, itemId);
@@ -833,15 +878,20 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       setDraftId(input.orderId);
       setOrderNumber(input.orderNumber);
       setOrderType(input.orderType);
-      setTableId(input.tableId ?? '');
+      setTableId(input.orderType === 'dine_in' ? (input.tableId ?? '') : '');
       setCustomer(input.customer);
       setCustomerSearch(input.customer?.name ?? '');
       setCustomerMatches([]);
-      setDeliveryRecipient(input.deliveryRecipient);
-      setDeliveryPhone(input.deliveryPhone);
-      setDeliveryAddress(input.deliveryAddress);
-      setDeliveryFee(decimalInput(input.deliveryFeeMinor));
+      setDeliveryRecipient(input.orderType === 'delivery' ? input.deliveryRecipient : '');
+      setDeliveryPhone(input.orderType === 'delivery' ? input.deliveryPhone : '');
+      setDeliveryAddress(input.orderType === 'delivery' ? input.deliveryAddress : '');
+      setDeliveryFee(
+        input.orderType === 'delivery' && input.deliveryFeeMinor > 0n
+          ? decimalInput(input.deliveryFeeMinor)
+          : '',
+      );
       setDiscount(decimalInput(input.discountMinor));
+      autoSaveFailureSignatureRef.current = '';
       setLines(input.lines);
       const savedTax = input.lines[0];
       if (savedTax) {
@@ -1298,10 +1348,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                 key={type}
                 className={orderType === type ? 'selected' : ''}
                 disabled={!!viewingPaidOrder}
-                onClick={() => {
-                  setOrderType(type);
-                  setSavedAt(null);
-                }}
+                onClick={() => changeOrderType(type)}
               >
                 <Icon name={icon} />
                 {label}

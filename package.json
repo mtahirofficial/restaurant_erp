@@ -16,6 +16,7 @@
     "build": "pnpm -r --if-present build",
     "lint": "eslint .",
     "typecheck": "pnpm -r --if-present typecheck",
+    "test:env-safety": "node --test scripts/env-safety.test.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

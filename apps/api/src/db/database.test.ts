@@ -257,11 +257,11 @@ test('SQLite initialization executes all ordered migrations idempotently and rec
   const db = await createDb();
   migrateSqlite(db, migrationsPath);
   const status = sqliteStatus(db, migrationsPath);
-  assert.equal(status.length, 24);
-  assert.equal(status[23]?.version, '024');
+  assert.equal(status.length, 25);
+  assert.equal(status[24]?.version, '025');
   assert.equal(
     sqliteAll<{ name: string }>(db, "SELECT name FROM sqlite_master WHERE type='table'").length,
-    105,
+    106,
   );
   db.close();
 });
@@ -3685,7 +3685,7 @@ test('file-backed SQLite initialization persists migration history', async () =>
     await writeFile(file, Buffer.from(db.export()));
     db.close();
     const reopened = new SQL.Database(await readFile(file));
-    assert.equal(sqliteStatus(reopened, migrationsPath).length, 24);
+    assert.equal(sqliteStatus(reopened, migrationsPath).length, 25);
     reopened.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

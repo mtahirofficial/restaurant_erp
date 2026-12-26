@@ -3,7 +3,11 @@
 import React from 'react';
 import { PosIcon } from '../../../packages/ui/src/PosIcon';
 import { preferredPaperWidth, printHtml } from './browser-print';
-import { buildWebCheckoutRequest, getWebCheckoutGuidance } from './web-checkout';
+import {
+  buildWebCheckoutRequest,
+  getWebCheckoutGuidance,
+  isKitchenPrintOrderReady,
+} from './web-checkout';
 import {
   buildCustomerInvoiceHtml,
   buildKitchenTicketHtml,
@@ -44,6 +48,7 @@ type Draft = {
   total_minor: string;
   updated_at: string;
 };
+type LineModifier = { id: string; name: string; priceDeltaMinor: number };
 type Line = {
   id: string;
   variantId: string;
@@ -51,6 +56,7 @@ type Line = {
   notes: string;
   product: Product;
   savedTotalMinor?: string;
+  modifiers?: LineModifier[];
 };
 type SavedTotals = {
   subtotalMinor: bigint;
@@ -72,7 +78,14 @@ export type PosCatalog = {
   devicePosAvailable: boolean;
   checkoutActorId: string;
   drafts: Draft[];
-  kitchenPrintJobs: Array<{ order_item_id: string; status: string }>;
+  kitchenPrintJobs: Array<{
+    id?: string;
+    order_item_id: string;
+    status: string;
+    error_details?: string | null;
+    attempt_count?: number;
+    reprint_reason?: string | null;
+  }>;
 };
 
 function newId() {
@@ -134,6 +147,8 @@ export function PosWorkspace({
   const [viewOnly, setViewOnly] = React.useState(false);
   const [payableDraft, setPayableDraft] = React.useState(false);
   const [paidView, setPaidView] = React.useState(false);
+  const [lockedDraftReason, setLockedDraftReason] = React.useState('');
+  const [printedItemIds, setPrintedItemIds] = React.useState<string[]>([]);
   const [savedPayment, setSavedPayment] = React.useState<{
     status: string;
     currency: string;
@@ -163,11 +178,12 @@ export function PosWorkspace({
     number: string;
   } | null>(null);
   const [printed, setPrinted] = React.useState<Record<string, string>>({});
+  const [printJobs, setPrintJobs] = React.useState(catalog.kitchenPrintJobs);
   const orderId = React.useRef('');
   const generation = React.useRef(0);
   const queue = React.useRef<Promise<unknown>>(Promise.resolve());
   const lastSignature = React.useRef('');
-  const skipSave = React.useRef(false);
+  const skipSaveSignature = React.useRef<string | null>(null);
   const checkoutAttempt = React.useRef<Record<string, unknown> | null>(null);
   const paymentInFlight = React.useRef(false);
   const attemptStorageKey =
@@ -200,6 +216,9 @@ export function PosWorkspace({
   React.useEffect(() => {
     setDrafts(catalog.drafts);
   }, [catalog.drafts]);
+  React.useEffect(() => {
+    setPrintJobs(catalog.kitchenPrintJobs);
+  }, [catalog.kitchenPrintJobs]);
   React.useEffect(() => {
     let live = true;
     setPrintWidths({ invoice: 80, kitchen: 80 });
@@ -238,6 +257,7 @@ export function PosWorkspace({
       live = false;
     };
   }, [catalog.branchId, catalog.permissions]);
+  const hasModifiers = lines.some((line) => (line.modifiers?.length ?? 0) > 0);
   const tax = catalog.taxRates.find((rate) => rate.id === taxId);
   const discountMinor = amount(discount);
   const deliveryMinor = orderType === 'delivery' ? amount(deliveryFee) : 0n;
@@ -250,6 +270,11 @@ export function PosWorkspace({
           quantity: line.quantity,
           unitPriceMinor: BigInt(line.product.priceMinor),
           taxRateBasisPoints: tax?.rateBasisPoints ?? 0,
+          modifiers: (line.modifiers ?? []).map((mod) => ({
+            id: mod.id,
+            name: mod.name,
+            priceDeltaMinor: BigInt(mod.priceDeltaMinor),
+          })),
         })),
         discountMinor,
         deliveryMinor,
@@ -258,6 +283,7 @@ export function PosWorkspace({
       /* Invalid totals remain unavailable until corrected. */
     }
   }
+  const validKitchenOrderDetails = isKitchenPrintOrderReady(orderType, tableId);
   const validDetails =
     orderType === 'dine_in'
       ? !!tableId
@@ -278,10 +304,12 @@ export function PosWorkspace({
     ),
     supportedTax: taxId !== '__saved__' && (!taxId || Boolean(tax)),
     validTotal: Boolean(totals && totals.totalMinor > 0n),
+    hasModifiers,
   });
-  const signature =
-    (!viewOnly || payableDraft) && taxId !== '__saved__' && totals && validDetails
+  const kitchenSignature =
+    !viewOnly && taxId !== '__saved__' && totals && validKitchenOrderDetails
       ? JSON.stringify({
+          branchId: catalog.branchId,
           orderType,
           tableId: orderType === 'dine_in' ? tableId : null,
           customerId: customer?.id ?? null,
@@ -298,10 +326,11 @@ export function PosWorkspace({
             taxRateName: tax?.name ?? null,
             taxRateBasisPoints: tax?.rateBasisPoints ?? 0,
             notes: line.notes,
-            modifiers: [],
+            modifiers: line.modifiers ?? [],
           })),
         })
       : '';
+  const signature = validDetails ? kitchenSignature : '';
   const currentSignature = React.useRef(signature);
   currentSignature.current = signature;
 
@@ -349,7 +378,10 @@ export function PosWorkspace({
   }, [customerSearch, customer, catalog.permissions]);
 
   const persist = React.useCallback(
-    (payload: string): Promise<{ orderId: string; orderNumber: string; savedAt: string }> => {
+    (
+      payload: string,
+      options?: { purpose?: 'kitchen_print' },
+    ): Promise<{ orderId: string; orderNumber: string; savedAt: string }> => {
       const epoch = generation.current;
       const operation = queue.current
         .catch(() => undefined)
@@ -363,11 +395,14 @@ export function PosWorkspace({
             const result = await workspaceRequest('pos/drafts', 'POST', {
               ...JSON.parse(payload),
               orderId: orderId.current,
+              ...(options?.purpose ? { purpose: options.purpose } : {}),
             });
             if (epoch !== generation.current) throw new Error('Order changed while saving.');
             lastSignature.current = payload;
             setOrderNumber(result.orderNumber);
-            if (currentSignature.current === payload) setSavedAt(result.savedAt);
+            if (currentSignature.current === payload || options?.purpose === 'kitchen_print') {
+              setSavedAt(result.savedAt);
+            }
             setError('');
             const body = JSON.parse(payload) as { orderType: string; tableId: string | null };
             const updated: Draft = {
@@ -395,18 +430,12 @@ export function PosWorkspace({
   );
 
   React.useEffect(() => {
-    if (skipSave.current && signature) {
-      skipSave.current = false;
-      lastSignature.current = signature;
+    if (skipSaveSignature.current === '__pending__' && kitchenSignature) {
+      skipSaveSignature.current = null;
+      lastSignature.current = kitchenSignature;
       return;
     }
-    if (
-      !catalog.devicePosAvailable ||
-      !canCreate ||
-      !signature ||
-      lastSignature.current === signature ||
-      paymentOpen
-    )
+    if (!canCreate || viewOnly || !signature || lastSignature.current === signature || paymentOpen)
       return;
     const timer = window.setTimeout(() => {
       if (currentSignature.current !== signature) return;
@@ -415,7 +444,7 @@ export function PosWorkspace({
       );
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [signature, catalog.devicePosAvailable, canCreate, paymentOpen, persist]);
+  }, [signature, canCreate, viewOnly, paymentOpen, persist]);
 
   function changed() {
     setSavedAt('');
@@ -437,7 +466,12 @@ export function PosWorkspace({
   }
   function quantity(id: string, delta: number) {
     const line = lines.find((entry) => entry.id === id);
-    if (line && lines.length === 1 && delta <= -line.quantity && lastSignature.current) {
+    if (!line) return;
+    if (delta <= -line.quantity && printedItemIds.includes(id)) {
+      setError('Items with kitchen print history cannot be removed.');
+      return;
+    }
+    if (lines.length === 1 && delta <= -line.quantity && lastSignature.current) {
       if (!window.confirm('Clear this ticket? The saved draft will remain in Active orders.'))
         return;
       reset();
@@ -457,7 +491,7 @@ export function PosWorkspace({
     orderId.current = '';
     lastSignature.current = '';
     checkoutAttempt.current = null;
-    skipSave.current = false;
+    skipSaveSignature.current = null;
     setOrderType('dine_in');
     setTableId('');
     setLines([]);
@@ -474,6 +508,8 @@ export function PosWorkspace({
     setViewOnly(false);
     setPayableDraft(false);
     setPaidView(false);
+    setLockedDraftReason('');
+    setPrintedItemIds([]);
     setSavedPayment(null);
     setSavedTotals(null);
     setSavedAt('');
@@ -529,6 +565,7 @@ export function PosWorkspace({
           unitPriceMinor: number;
           lineTotalMinor: number;
           notes: string;
+          modifiers?: LineModifier[];
         }) => {
           const product = catalog.products.find((p) => p.id === line.variantId);
           return {
@@ -537,6 +574,7 @@ export function PosWorkspace({
             quantity: line.quantity,
             notes: line.notes ?? '',
             savedTotalMinor: String(line.lineTotalMinor),
+            modifiers: Array.isArray(line.modifiers) ? line.modifiers : [],
             product: {
               id: line.variantId,
               categoryId: product?.categoryId ?? null,
@@ -550,16 +588,23 @@ export function PosWorkspace({
           };
         },
       );
+      const isFinalizedOrder = loaded?.kind === 'order';
+      const isDraftEditable = !isFinalizedOrder && result.editable !== false && canCreate;
       reset();
       orderId.current = id;
-      skipSave.current = !loaded && catalog.devicePosAvailable;
-      setViewOnly(Boolean(loaded) || !catalog.devicePosAvailable);
-      setPayableDraft(
-        (!catalog.devicePosAvailable || loaded?.kind === 'draft') &&
-          (!loaded || loaded.kind === 'draft') &&
-          canCreate &&
-          catalog.permissions.includes('pos.order.finalize'),
+      skipSaveSignature.current = isDraftEditable ? '__pending__' : null;
+      setViewOnly(!isDraftEditable);
+      setLockedDraftReason(
+        isFinalizedOrder
+          ? ''
+          : !canCreate
+            ? 'Draft · View only (order creation permission required)'
+            : result.editable === false
+              ? 'Draft · View only (existing payment or invoice recorded)'
+              : '',
       );
+      setPrintedItemIds(Array.isArray(result.printedItemIds) ? result.printedItemIds : []);
+      setPayableDraft(isDraftEditable && catalog.permissions.includes('pos.order.finalize'));
       setSavedTotals({
         subtotalMinor: BigInt(input.subtotalMinor),
         discountMinor: BigInt(input.discountMinor),
@@ -587,15 +632,45 @@ export function PosWorkspace({
         (rate) =>
           rate.name === first?.taxRateName && rate.rateBasisPoints === first?.taxRateBasisPoints,
       );
-      setTaxId(
+      const resolvedTaxId =
         uniform && matching
           ? matching.id
           : uniform && !first?.taxRateName && !first?.taxRateBasisPoints
             ? ''
-            : '__saved__',
-      );
+            : '__saved__';
+      setTaxId(resolvedTaxId);
+      if (resolvedTaxId === '__saved__') skipSaveSignature.current = null;
       setOrderNumber(input.orderNumber);
       setSavedAt(result.savedAt);
+      if (
+        catalog.branchId &&
+        (catalog.permissions.includes('printing.kitchen') ||
+          catalog.permissions.includes('printing.history.view'))
+      ) {
+        void workspaceRequest(
+          'pos/web/orders/' +
+            encodeURIComponent(id) +
+            '/kitchen-print-history?branchId=' +
+            encodeURIComponent(catalog.branchId),
+        )
+          .then((history) => {
+            if (orderId.current === id && Array.isArray(history?.jobs)) {
+              setPrintJobs((prev) => [
+                ...history.jobs,
+                ...prev.filter(
+                  (entry) =>
+                    !history.jobs.some(
+                      (job: { order_item_id: string }) =>
+                        job.order_item_id && job.order_item_id === entry.order_item_id,
+                    ),
+                ),
+              ]);
+            }
+          })
+          .catch(() => {
+            /* Keep catalog print statuses if detailed history is unavailable. */
+          });
+      }
       return true;
     } catch (cause) {
       setError(message(cause, 'Could not open the order.'));
@@ -628,7 +703,14 @@ export function PosWorkspace({
         if (opened && result.kind === 'order') {
           setPaidView(true);
           setSavedPayment({
-            status: result.paymentStatus === 'paid' ? 'Paid' : String(result.status),
+            status:
+              result.status === 'voided'
+                ? 'Voided'
+                : result.paymentStatus === 'refunded'
+                  ? 'Refunded'
+                  : result.paymentStatus === 'paid'
+                    ? 'Paid'
+                    : String(result.status),
             currency: catalog.currency,
             tableCode: null,
             paid: null,
@@ -647,7 +729,14 @@ export function PosWorkspace({
       setViewOnly(true);
       setPaidView(true);
       setSavedPayment({
-        status: result.paymentStatus === 'paid' ? 'Paid' : String(result.status),
+        status:
+          result.status === 'voided'
+            ? 'Voided'
+            : result.paymentStatus === 'refunded'
+              ? 'Refunded'
+              : result.paymentStatus === 'paid'
+                ? 'Paid'
+                : String(result.status),
         currency: invoice.currencyCode,
         tableCode: invoice.tableCode ?? null,
         paid: invoice.paidMinor,
@@ -741,36 +830,116 @@ export function PosWorkspace({
     }
   }
   async function kitchenPrint(line: Line) {
-    if (!catalog.devicePosAvailable || !signature) {
-      setError('Select the required order details and save on a registered POS before printing.');
+    if (!canPrint || !kitchenSignature) {
+      setError(
+        !canPrint
+          ? 'Kitchen printing requires branch access and printing.kitchen permission.'
+          : orderType === 'dine_in' && !tableId
+            ? 'Select a dining table before printing.'
+            : 'Add valid order items before printing.',
+      );
       return;
     }
+    const priorJob = printJobs.find((job) => job.order_item_id === line.id);
     const previous =
-      printed[line.id] ??
-      catalog.kitchenPrintJobs.find((job) => job.order_item_id === line.id)?.status;
-    if (previous && !window.confirm('This item has a previous print attempt. Print it again?'))
-      return;
+      printed[line.id] ?? priorJob?.status ?? (printedItemIds.includes(line.id) ? 'submitted' : '');
+    let reprintReason = '';
+    if (previous) {
+      if (!catalog.permissions.includes('printing.kitchen.reprint')) {
+        setError('Missing printing.kitchen.reprint permission to reprint this kitchen item.');
+        return;
+      }
+      if (
+        !window.confirm(
+          'This item was already sent to the kitchen. A duplicate may be prepared. Print it again?',
+        )
+      )
+        return;
+      reprintReason = window.prompt('Reason for reprinting this kitchen item?')?.trim() ?? '';
+      if (!reprintReason) {
+        setError('A reprint reason is required.');
+        return;
+      }
+    }
     setBusy(true);
     setError('');
     setNotice('');
+    let createdJobId: string | null = null;
     try {
-      const saved = await persist(signature);
+      const saved = await persist(
+        kitchenSignature,
+        validDetails ? undefined : { purpose: 'kitchen_print' },
+      );
       const result = await workspaceRequest(
-        'pos/orders/' +
+        'pos/web/orders/' +
           encodeURIComponent(saved.orderId) +
           '/items/' +
           encodeURIComponent(line.id) +
-          '/kitchen-ticket',
-      );
-      printHtml(
-        buildKitchenTicketHtml({
-          ...(result.ticket as KitchenTicketSnapshot),
+          '/kitchen-print',
+        'POST',
+        {
+          branchId: catalog.branchId,
+          idempotencyKey: newId(),
           paperWidthMm: printWidths.kitchen,
-        }),
-        'Kitchen ' + (saved.orderNumber || orderNumber),
+          ...(reprintReason ? { reprintReason } : {}),
+        },
       );
-      setPrinted((old) => ({ ...old, [line.id]: new Date().toLocaleTimeString() }));
-      setNotice('Kitchen ticket submitted to the print dialog. Paper output is unconfirmed.');
+      createdJobId = typeof result.jobId === 'string' && result.jobId ? result.jobId : null;
+      const ticket = {
+        ...(result.ticket as KitchenTicketSnapshot),
+        paperWidthMm: printWidths.kitchen,
+      };
+      try {
+        printHtml(buildKitchenTicketHtml(ticket), 'Kitchen ' + (saved.orderNumber || orderNumber));
+      } catch (printCause) {
+        const printError = message(printCause, 'Browser printing is unavailable.');
+        if (createdJobId) {
+          await workspaceRequest(
+            'pos/web/kitchen-print/' + encodeURIComponent(createdJobId) + '/attempts',
+            'POST',
+            { branchId: catalog.branchId, status: 'failed', error: printError },
+          ).catch(() => undefined);
+          setPrintJobs((old) => [
+            {
+              id: createdJobId!,
+              order_item_id: line.id,
+              status: 'failed',
+              error_details: printError,
+              reprint_reason: reprintReason || null,
+            },
+            ...old.filter((entry) => entry.order_item_id !== line.id),
+          ]);
+        }
+        setPrinted((old) => ({ ...old, [line.id]: 'failed' }));
+        if (createdJobId) {
+          setPrintedItemIds((old) => (old.includes(line.id) ? old : [...old, line.id]));
+        }
+        throw new Error('Browser print failed: ' + printError);
+      }
+      if (createdJobId) {
+        await workspaceRequest(
+          'pos/web/kitchen-print/' + encodeURIComponent(createdJobId) + '/attempts',
+          'POST',
+          { branchId: catalog.branchId, status: 'submitted' },
+        );
+        setPrintJobs((old) => [
+          {
+            id: createdJobId!,
+            order_item_id: line.id,
+            status: 'submitted',
+            reprint_reason: reprintReason || null,
+          },
+          ...old.filter((entry) => entry.order_item_id !== line.id),
+        ]);
+        setPrintedItemIds((old) => (old.includes(line.id) ? old : [...old, line.id]));
+      }
+      setPrinted((old) => ({ ...old, [line.id]: 'submitted' }));
+      setNotice(
+        result.warning
+          ? 'Kitchen ticket submitted to the browser print dialog. Paper output is unconfirmed. ' +
+              String(result.warning)
+          : 'Kitchen ticket submitted to the browser print dialog. Paper output is unconfirmed.',
+      );
     } catch (cause) {
       setError(message(cause, 'Kitchen printing failed.'));
     } finally {
@@ -821,11 +990,15 @@ export function PosWorkspace({
     setNotice('');
     try {
       if (!checkoutAttempt.current) {
-        const draftOrderId = payableDraft
-          ? orderId.current
-          : catalog.devicePosAvailable
-            ? (await persist(signature)).orderId
-            : null;
+        let draftOrderId: string | null = null;
+        if (orderId.current) {
+          draftOrderId =
+            lastSignature.current !== signature || !savedAt
+              ? (await persist(signature)).orderId
+              : orderId.current;
+        } else if (catalog.devicePosAvailable) {
+          draftOrderId = (await persist(signature)).orderId;
+        }
         const cart = JSON.parse(signature) as {
           orderType: OrderType;
           tableId: string | null;
@@ -927,7 +1100,7 @@ export function PosWorkspace({
   const summary = showingSavedTotals || totals;
   const displayCurrency = savedPayment?.currency ?? catalog.currency;
   const canPay = catalog.canCheckout && checkoutGuidance?.kind !== 'configuration';
-  const canPrint = catalog.devicePosAvailable && catalog.permissions.includes('printing.kitchen');
+  const canPrint = Boolean(catalog.branchId) && catalog.permissions.includes('printing.kitchen');
 
   return (
     <main className="web-pos-page">
@@ -1147,15 +1320,17 @@ export function PosWorkspace({
         </section>
 
         <aside className="web-ticket-panel" aria-label="Order ticket">
-          {viewOnly && (
+          {viewOnly ? (
             <p className="web-view-only" role="status">
               {paidView
-                ? 'Completed order · View only'
-                : payableDraft
-                  ? 'Saved draft · Ready for payment'
-                  : 'Draft · View only'}
+                ? `${savedPayment?.status ?? 'Completed'} order · View only`
+                : lockedDraftReason || 'Order · View only'}
             </p>
-          )}
+          ) : orderNumber ? (
+            <p className="web-view-only" role="status">
+              Active order · Editable
+            </p>
+          ) : null}
           <div className="web-ticket-meta">
             <div className="web-customer-control">
               <span className="web-customer-avatar">
@@ -1288,9 +1463,11 @@ export function PosWorkspace({
             {lines.length ? (
               lines.map((line) => {
                 const calculated = totals?.lines.find((entry) => entry.id === line.id);
+                const isLinePrinted = printedItemIds.includes(line.id);
                 const previous =
                   printed[line.id] ??
-                  catalog.kitchenPrintJobs.find((job) => job.order_item_id === line.id)?.status;
+                  printJobs.find((job) => job.order_item_id === line.id)?.status ??
+                  (isLinePrinted ? 'submitted' : undefined);
                 return (
                   <article className="web-ticket-line" key={line.id}>
                     <div className="web-line-main">
@@ -1299,14 +1476,19 @@ export function PosWorkspace({
                         {line.product.name} ·{' '}
                         {formatMinor(line.product.priceMinor, displayCurrency)}
                       </small>
+                      {!!line.modifiers?.length && (
+                        <small>Modifiers: {line.modifiers.map((mod) => mod.name).join(', ')}</small>
+                      )}
                       <small>
                         {previous === 'failed'
                           ? 'Print submission failed'
-                          : previous === 'pending' || previous === 'printing'
-                            ? 'Print pending'
-                            : previous
-                              ? 'Submitted · output unconfirmed'
-                              : 'Not printed'}
+                          : previous === 'cancelled'
+                            ? 'Print cancelled'
+                            : previous === 'pending' || previous === 'printing'
+                              ? 'Print pending'
+                              : previous
+                                ? 'Submitted · output unconfirmed'
+                                : 'Not printed'}
                       </small>
                       <textarea
                         aria-label={'Note for ' + line.product.productName}
@@ -1359,12 +1541,16 @@ export function PosWorkspace({
                           type="button"
                           className="web-small-icon"
                           title={
-                            canPrint
-                              ? 'Kitchen print'
-                              : 'Kitchen printing requires a registered POS session and permission'
+                            !canPrint
+                              ? 'Kitchen printing requires branch access and printing.kitchen permission'
+                              : !validKitchenOrderDetails
+                                ? 'Select a dining table before printing'
+                                : previous
+                                  ? 'Reprint kitchen ticket'
+                                  : 'Kitchen print'
                           }
                           aria-label={'Kitchen print ' + line.product.productName}
-                          disabled={busy || viewOnly || !canPrint || !validDetails}
+                          disabled={busy || viewOnly || !canPrint || !validKitchenOrderDetails}
                           onClick={() => void kitchenPrint(line)}
                         >
                           <PosIcon name="printer" />
@@ -1372,9 +1558,13 @@ export function PosWorkspace({
                         <button
                           type="button"
                           className="web-small-icon remove"
-                          title="Remove item"
-                          aria-label={'Remove ' + line.product.productName}
-                          disabled={busy || saving || viewOnly}
+                          title={isLinePrinted ? 'Printed items cannot be removed' : 'Remove item'}
+                          aria-label={
+                            isLinePrinted
+                              ? 'Cannot remove printed ' + line.product.productName
+                              : 'Remove ' + line.product.productName
+                          }
+                          disabled={busy || saving || viewOnly || isLinePrinted}
                           onClick={() => quantity(line.id, -line.quantity)}
                         >
                           <PosIcon name="trash" />
@@ -1538,11 +1728,27 @@ export function PosWorkspace({
                   {paidView ? 'Reprint invoice' : 'Print invoice'}
                 </button>
               )}
+            {!viewOnly && canCreate && (
+              <button
+                type="button"
+                className="web-pos-new"
+                disabled={busy || saving || !signature || lastSignature.current === signature}
+                onClick={() => {
+                  void persist(signature)
+                    .then(() => setNotice('Order saved.'))
+                    .catch((cause: unknown) =>
+                      setError(message(cause, 'Could not save the order.')),
+                    );
+                }}
+              >
+                {saving ? 'Saving…' : 'Save order'}
+              </button>
+            )}
             {(!viewOnly || payableDraft) && (
               <button
                 type="button"
                 className="web-pay-button"
-                disabled={!canPay || !lines.length || busy || saving}
+                disabled={!canPay || !lines.length || busy || saving || hasModifiers}
                 aria-describedby={checkoutGuidance ? 'web-checkout-guidance' : undefined}
                 onClick={beginPayment}
               >

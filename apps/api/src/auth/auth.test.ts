@@ -10,6 +10,7 @@ import {
 import { migrateSqlite } from '../db/migrate.js';
 import { hasPermission, isBranchAuthorized, isSessionAuthorized } from './middleware.js';
 import { createOfflineGrant } from './offline-grant.js';
+import { loginThrottleDetails } from './routes.js';
 import {
   hashPassword,
   refreshDisposition,
@@ -255,4 +256,21 @@ test('SQLite auth migration creates offline session tables and unique login name
     ),
   );
   db.close();
+});
+
+test('login throttle helper reports remaining wait accurately without locking expired attempts', () => {
+  const now = new Date('2026-12-26T11:10:00.000Z');
+  assert.deepEqual(loginThrottleDetails(null, now), { throttled: false });
+  assert.deepEqual(loginThrottleDetails('2026-12-26T11:10:00.000Z', now), { throttled: false });
+  assert.deepEqual(loginThrottleDetails('2026-12-26T11:05:00.000Z', now), { throttled: false });
+  assert.deepEqual(loginThrottleDetails('2026-12-26T11:10:45.000Z', now), {
+    throttled: true,
+    retryAfterSeconds: 45,
+    message: 'Too many failed sign-in attempts. Please wait 1 minute and try again.',
+  });
+  assert.deepEqual(loginThrottleDetails('2026-12-26T11:16:36.000Z', now), {
+    throttled: true,
+    retryAfterSeconds: 396,
+    message: 'Too many failed sign-in attempts. Please wait 7 minutes and try again.',
+  });
 });

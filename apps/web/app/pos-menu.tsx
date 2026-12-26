@@ -1,15 +1,24 @@
 'use client';
 
 import React from 'react';
-import { workspaceRequest } from './workspace-data';
+import { useRouter } from 'next/navigation';
+import {
+  buildLoginUrl,
+  currentReturnPath,
+  isAuthStatusError,
+  type AuthFailureReason,
+} from './auth-redirect';
+import { csrfToken, workspaceRequest } from './workspace-data';
 import { PosWorkspace, type PosCatalog } from './pos-workspace';
 
 export function PosMenu() {
+  const router = useRouter();
   const [catalog, setCatalog] = React.useState<PosCatalog | null>(null);
   const [branch, setBranch] = React.useState('');
   const [revision, setRevision] = React.useState(0);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState('');
+  const [authFailure, setAuthFailure] = React.useState<AuthFailureReason | null>(null);
   const [initialOrder, setInitialOrder] = React.useState('');
   const [ready, setReady] = React.useState(false);
 
@@ -25,6 +34,7 @@ export function PosMenu() {
     let current = true;
     setLoading(true);
     setError('');
+    setAuthFailure(null);
     void (async () => {
       const data = await workspaceRequest(
         'management/workspace/catalog' + (branch ? '?branchId=' + encodeURIComponent(branch) : ''),
@@ -34,6 +44,7 @@ export function PosMenu() {
         try {
           bootstrap = await workspaceRequest('pos/bootstrap');
         } catch (cause) {
+          if (isAuthStatusError(cause)) throw cause;
           if (current)
             setError(cause instanceof Error ? cause.message : 'Could not load the POS session.');
         }
@@ -74,11 +85,26 @@ export function PosMenu() {
         devicePosAvailable: Boolean(bootstrap),
         checkoutActorId: String(data.checkoutActorId ?? ''),
         drafts: bootstrap?.drafts ?? data.drafts ?? [],
-        kitchenPrintJobs: bootstrap?.kitchenPrintJobs ?? [],
+        kitchenPrintJobs: bootstrap?.kitchenPrintJobs ?? data.kitchenPrintJobs ?? [],
       });
     })()
       .catch((cause: unknown) => {
-        if (current) setError(cause instanceof Error ? cause.message : 'Could not load the menu.');
+        if (!current) return;
+        if (isAuthStatusError(cause)) {
+          const reason: AuthFailureReason = csrfToken() ? 'expired' : 'required';
+          setCatalog(null);
+          setAuthFailure(reason);
+          setError(
+            reason === 'expired'
+              ? 'Your session has expired. Please sign in again.'
+              : 'Authentication required',
+          );
+          if (reason === 'expired') {
+            router.replace(buildLoginUrl(currentReturnPath(), reason));
+          }
+          return;
+        }
+        setError(cause instanceof Error ? cause.message : 'Could not load the menu.');
       })
       .finally(() => {
         if (current) setLoading(false);
@@ -86,9 +112,16 @@ export function PosMenu() {
     return () => {
       current = false;
     };
-  }, [branch, revision, ready]);
+  }, [branch, revision, ready, router]);
 
   const refresh = () => setRevision((value) => value + 1);
+  const handleRetry = () => {
+    if (authFailure) {
+      router.replace(buildLoginUrl(currentReturnPath(), authFailure));
+      return;
+    }
+    refresh();
+  };
   if (!catalog) {
     return (
       <main className="web-pos-loading">
@@ -97,7 +130,9 @@ export function PosMenu() {
         ) : (
           <>
             <p role="alert">{error}</p>
-            <button onClick={refresh}>Try again</button>
+            <button type="button" onClick={handleRetry}>
+              Try again
+            </button>
           </>
         )}
       </main>

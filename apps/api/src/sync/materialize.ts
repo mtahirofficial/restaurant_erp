@@ -186,8 +186,11 @@ export async function processSyncEvent(pool: Pool, org: string, device: string, 
     if (typeof actor === 'string' && actor !== ctx.actorId) await verifyActor(ctx, actor);
     await checkDependencies(c, org, id);
     const [earlier] = await c.query<RowDataPacket[]>(
-      "SELECT i.status FROM sync_events p JOIN sync_inbox i ON i.organization_id=p.organization_id AND i.device_id=p.device_id AND i.event_id=p.id WHERE p.organization_id=? AND p.device_id=? AND p.aggregate_type=? AND p.aggregate_id=? AND p.sequence_no<? AND i.status<>'applied' ORDER BY p.sequence_no LIMIT 1",
-      [org, device, e.aggregate_type, e.aggregate_id, e.sequence_no],
+      `SELECT i.status FROM sync_events p JOIN sync_inbox i ON i.organization_id=p.organization_id AND i.device_id=p.device_id AND i.event_id=p.id
+       WHERE p.organization_id=? AND p.device_id=? AND p.aggregate_type=? AND p.aggregate_id=? AND p.sequence_no<? AND i.status<>'applied'
+         AND NOT EXISTS(SELECT 1 FROM sync_event_dependencies d WHERE d.organization_id=p.organization_id AND d.event_id=p.id AND d.depends_on_event_id=?)
+       ORDER BY p.sequence_no LIMIT 1`,
+      [org, device, e.aggregate_type, e.aggregate_id, e.sequence_no, id],
     );
     if (earlier.length) {
       if (['permanently_failed', 'conflict', 'rejected'].includes(String(earlier[0]?.status)))

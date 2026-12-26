@@ -505,13 +505,20 @@ export async function updateCustomer(
   return { ...input, name, phone, email };
 }
 
+export const OFFLINE_DELIVERY_KITCHEN_UNSAVED = 'OFFLINE_DELIVERY_KITCHEN_UNSAVED';
+
 export async function saveDraftOrder(
   grant: OfflineGrant,
   input: DraftInput,
   accessToken: string | null = null,
+  options?: { purpose?: 'kitchen_print' },
 ) {
   assertPermission(grant, 'pos.order.create');
   if (input.discountMinor > 0n) assertPermission(grant, 'pos.discount.apply');
+  const effectiveDeliveryFeeMinor = input.orderType === 'delivery' ? input.deliveryFeeMinor : 0n;
+  const effectiveDeliveryRecipient = input.orderType === 'delivery' ? input.deliveryRecipient : '';
+  const effectiveDeliveryPhone = input.orderType === 'delivery' ? input.deliveryPhone : '';
+  const effectiveDeliveryAddress = input.orderType === 'delivery' ? input.deliveryAddress : '';
   if (navigator.onLine && accessToken) {
     const requestedOrderId = input.orderId ?? id();
     const response = await fetch(`${apiUrl}/api/pos/drafts`, {
@@ -525,11 +532,12 @@ export async function saveDraftOrder(
         orderType: input.orderType,
         tableId: input.orderType === 'dine_in' ? input.tableId : null,
         customerId: input.customer?.id ?? null,
-        deliveryRecipient: input.deliveryRecipient,
-        deliveryPhone: input.deliveryPhone,
-        deliveryAddress: input.deliveryAddress,
-        deliveryFeeMinor: safeInteger(input.deliveryFeeMinor, 'Delivery fee'),
+        deliveryRecipient: effectiveDeliveryRecipient,
+        deliveryPhone: effectiveDeliveryPhone,
+        deliveryAddress: effectiveDeliveryAddress,
+        deliveryFeeMinor: safeInteger(effectiveDeliveryFeeMinor, 'Delivery fee'),
         discountMinor: safeInteger(input.discountMinor, 'Discount'),
+        ...(options?.purpose ? { purpose: options.purpose } : {}),
         items: input.lines.map((line) => ({
           id: line.id,
           variantId: line.variantId,
@@ -586,7 +594,7 @@ export async function saveDraftOrder(
     [grant.organizationId, grant.branchId, deviceId],
   );
   if (context.length !== 1) throw new Error('This branch and device are not provisioned locally.');
-  const totals = calculatePosTotals(input.lines, input.discountMinor, input.deliveryFeeMinor);
+  const totals = calculatePosTotals(input.lines, input.discountMinor, effectiveDeliveryFeeMinor);
   const at = now();
   const orderId = input.orderId ?? id();
   const sequence = await database.select<{ count: number }[]>(
@@ -611,13 +619,15 @@ export async function saveDraftOrder(
     customerId: input.customer?.id ?? null,
     customerName: input.customer?.name ?? null,
     customerPhone:
-      input.orderType === 'delivery' ? input.deliveryPhone.trim() : (input.customer?.phone ?? null),
-    deliveryAddress: input.orderType === 'delivery' ? input.deliveryAddress.trim() : null,
+      input.orderType === 'delivery'
+        ? effectiveDeliveryPhone.trim()
+        : (input.customer?.phone ?? null),
+    deliveryAddress: input.orderType === 'delivery' ? effectiveDeliveryAddress.trim() : null,
     deliveryRecipient:
       input.orderType === 'delivery'
-        ? input.deliveryRecipient.trim() || input.customer?.name
+        ? effectiveDeliveryRecipient.trim() || input.customer?.name
         : null,
-    deliveryFeeMinor: safeInteger(input.deliveryFeeMinor, 'Delivery fee'),
+    deliveryFeeMinor: safeInteger(effectiveDeliveryFeeMinor, 'Delivery fee'),
     discountMinor: safeInteger(totals.discountMinor, 'Discount'),
     subtotalMinor: safeInteger(totals.subtotalMinor, 'Subtotal'),
     taxMinor: safeInteger(totals.taxMinor, 'Tax'),
@@ -650,8 +660,10 @@ export async function saveDraftOrder(
   if (
     input.orderType === 'delivery' &&
     (!payload.deliveryAddress || !payload.deliveryRecipient || !payload.customerPhone)
-  )
+  ) {
+    if (options?.purpose === 'kitchen_print') throw new Error(OFFLINE_DELIVERY_KITCHEN_UNSAVED);
     throw new Error('Delivery requires a recipient name, phone number, and address.');
+  }
   if (input.orderType === 'dine_in' && !input.tableId) throw new Error('Select a dining table.');
   await database.execute(
     'INSERT INTO order_draft_write_requests(id,payload_json,created_at) VALUES(?,?,?)',
@@ -1049,6 +1061,31 @@ export async function finalizeOrder(
     }
     // If the network drops, the existing local transaction remains the offline checkout path.
   }
+  const database = await initializeLocalDatabase();
+  const orderRows = await database.select<
+    {
+      order_type: string;
+      delivery_recipient_name: string | null;
+      customer_phone_snapshot: string | null;
+      delivery_address_snapshot: string | null;
+    }[]
+  >(
+    `SELECT order_type,delivery_recipient_name,customer_phone_snapshot,delivery_address_snapshot
+     FROM orders WHERE organization_id=? AND branch_id=? AND id=? LIMIT 1`,
+    [grant.organizationId, grant.branchId, orderId],
+  );
+  const localOrder = orderRows[0];
+  if (
+    localOrder &&
+    localOrder.order_type === 'delivery' &&
+    (!localOrder.delivery_recipient_name?.trim() ||
+      !localOrder.customer_phone_snapshot?.trim() ||
+      !localOrder.delivery_address_snapshot?.trim())
+  ) {
+    throw new Error(
+      'Delivery requires recipient, phone and address before finalizing and issuing an invoice.',
+    );
+  }
   const shortages = await findInsufficientIngredients(grant, orderId);
   if (shortages.length) {
     const details = shortages
@@ -1059,7 +1096,6 @@ export async function finalizeOrder(
       .join('; ');
     throw new Error(`Insufficient ingredient stock — ${details}`);
   }
-  const database = await initializeLocalDatabase();
   const at = now();
   try {
     await database.execute(

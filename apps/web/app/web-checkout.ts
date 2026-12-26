@@ -1,5 +1,13 @@
 import type { PosPaymentInput } from '@restaurant/business-logic';
 
+/** Kitchen tickets never require customer or delivery details; only dine-in needs a table. */
+export function isKitchenPrintOrderReady(
+  orderType: 'dine_in' | 'takeaway' | 'delivery',
+  tableId: string,
+): boolean {
+  return orderType === 'dine_in' ? Boolean(tableId) : true;
+}
+
 export function getWebCheckoutGuidance(input: {
   branchId: string;
   locationCount: number | null;
@@ -12,6 +20,7 @@ export function getWebCheckoutGuidance(input: {
   deliveryComplete: boolean;
   supportedTax: boolean;
   validTotal: boolean;
+  hasModifiers?: boolean;
 }): { kind: 'configuration' | 'cart' | 'details' | 'tax' | 'total'; message: string } | null {
   if (!input.branchId)
     return { kind: 'configuration', message: 'Select an available branch to take payment.' };
@@ -26,6 +35,11 @@ export function getWebCheckoutGuidance(input: {
       message: 'This branch needs exactly one active stock location before checkout.',
     };
   if (!input.itemCount) return { kind: 'cart', message: 'Add an item to take payment.' };
+  if (input.hasModifiers)
+    return {
+      kind: 'configuration',
+      message: 'This draft includes item modifiers that must be checked out on its original POS.',
+    };
   if (input.discountNeedsPermission)
     return {
       kind: 'configuration',

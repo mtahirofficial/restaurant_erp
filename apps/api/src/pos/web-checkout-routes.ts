@@ -10,6 +10,19 @@ import { csrfGuard } from '../auth/routes.js';
 import { uuid } from '../auth/security.js';
 import { getMysqlPool } from '../db/mysql.js';
 import { checkoutWebPos, parseWebCheckout, WebCheckoutError } from './web-checkout.js';
+import type { Response } from 'express';
+import {
+  listWebKitchenPrintHistory,
+  mapWebKitchenPrintError,
+  recordWebKitchenPrintAttempt,
+  requestWebKitchenPrint,
+  WebKitchenPrintError,
+} from './web-kitchen-print.js';
+import {
+  publishWebSyncEvent,
+  resolveWebEventBranchId,
+  webOriginDeviceId,
+} from '../sync/web-publish.js';
 
 export const webCheckoutRouter = Router();
 webCheckoutRouter.use(csrfGuard, authenticate);
@@ -82,17 +95,59 @@ webCheckoutRouter.post(
     try {
       const auth = request.auth!;
       const id = uuid();
+      const code = 'POS-' + id.slice(0, 8).toUpperCase();
+      const auditId = uuid();
       const at = new Date();
       await connection.beginTransaction();
       await connection.query(
         'INSERT INTO customers(id,organization_id,code,name,phone,email,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,?)',
-        [id, auth.org, 'POS-' + id.slice(0, 8).toUpperCase(), name, phone, at, at],
+        [id, auth.org, code, name, phone, at, at],
       );
       await connection.query(
         `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
        VALUES(?,?,?,'pos.customer.create','customer',?,'{"source":"web"}',?,?,?)`,
-        [uuid(), auth.org, auth.sub, id, at, at, at],
+        [auditId, auth.org, auth.sub, id, at, at, at],
       );
+      const branchId = await resolveWebEventBranchId(connection, auth.org, auth.branch);
+      if (branchId) {
+        const eventId = uuid();
+        const atIso = at.toISOString();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: auth.org,
+          branchId,
+          actorUserId: auth.sub,
+          eventType: 'customer.create',
+          aggregateType: 'customer',
+          aggregateId: id,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: auth.org,
+            branchId,
+            deviceId: webOriginDeviceId(auth.org, branchId),
+            sourceTransactionId: id,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: atIso,
+            entityType: 'customer',
+            entityId: id,
+            operation: 'created',
+            actorUserId: auth.sub,
+            auditId,
+            dependsOnEventIds: [],
+            snapshot: {
+              id,
+              code,
+              name,
+              phone,
+              email: null,
+              createdAt: atIso,
+              updatedAt: atIso,
+            },
+          },
+        });
+      }
       await connection.commit();
       return response.status(201).json({ customer: { id, name, phone, email: null } });
     } catch (error) {
@@ -103,3 +158,113 @@ webCheckoutRouter.post(
     }
   },
 );
+
+function respondWebKitchenPrintError(
+  response: Response,
+  error: unknown,
+  action: 'request' | 'attempt' | 'history',
+) {
+  if (error instanceof WebKitchenPrintError) {
+    return sendError(response, error.status, error.code, error.message);
+  }
+  const mapped = mapWebKitchenPrintError(error);
+  console.error('Web kitchen print failed', {
+    action,
+    code: mapped.code,
+    driverCode: mapped.driverCode,
+    errorName: error instanceof Error ? error.name : 'UnknownError',
+  });
+  return sendError(response, mapped.status, mapped.code, mapped.message);
+}
+
+webCheckoutRouter.post(
+  '/orders/:orderId/items/:itemId/kitchen-print',
+  requirePermission('printing.kitchen'),
+  async (request, response) => {
+    try {
+      const auth = request.auth!;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const branchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      if (!branchId || !(await assertBranchAccess(auth, branchId)))
+        return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+      const result = await requestWebKitchenPrint(
+        getMysqlPool(),
+        {
+          organizationId: auth.org,
+          branchId,
+          userId: auth.sub,
+          permissions: auth.permissions,
+        },
+        {
+          orderId: request.params.orderId,
+          itemId: request.params.itemId,
+          idempotencyKey: body.idempotencyKey,
+          paperWidthMm: body.paperWidthMm,
+          reprintReason: body.reprintReason,
+        },
+      );
+      return response.status(result.historyRecorded && !result.duplicate ? 201 : 200).json(result);
+    } catch (error) {
+      return respondWebKitchenPrintError(response, error, 'request');
+    }
+  },
+);
+
+webCheckoutRouter.post(
+  '/kitchen-print/:jobId/attempts',
+  requirePermission('printing.kitchen'),
+  async (request, response) => {
+    try {
+      const auth = request.auth!;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const branchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      if (!branchId || !(await assertBranchAccess(auth, branchId)))
+        return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+      const result = await recordWebKitchenPrintAttempt(
+        getMysqlPool(),
+        {
+          organizationId: auth.org,
+          branchId,
+          userId: auth.sub,
+          permissions: auth.permissions,
+        },
+        {
+          jobId: request.params.jobId,
+          status: body.status,
+          error: body.error,
+        },
+      );
+      return response.status(201).json(result);
+    } catch (error) {
+      return respondWebKitchenPrintError(response, error, 'attempt');
+    }
+  },
+);
+
+webCheckoutRouter.get('/orders/:orderId/kitchen-print-history', async (request, response) => {
+  try {
+    const auth = request.auth!;
+    if (
+      !auth.permissions.includes('printing.kitchen') &&
+      !auth.permissions.includes('printing.history.view')
+    )
+      return sendError(response, 403, 'FORBIDDEN', 'Kitchen printing permission is required.');
+    const branchId =
+      typeof request.query.branchId === 'string' ? request.query.branchId.trim() : '';
+    if (!branchId || !(await assertBranchAccess(auth, branchId)))
+      return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+    const result = await listWebKitchenPrintHistory(
+      getMysqlPool(),
+      {
+        organizationId: auth.org,
+        branchId,
+        userId: auth.sub,
+        permissions: auth.permissions,
+      },
+      request.params.orderId,
+    );
+    return response.json(result);
+  } catch (error) {
+    return respondWebKitchenPrintError(response, error, 'history');
+  }
+});

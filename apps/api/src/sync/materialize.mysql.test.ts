@@ -233,8 +233,8 @@ test(
         [branch, org, 'MAIN', 'Main', at, at],
       );
       await pool.query(
-        'INSERT INTO users(id,organization_id,email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)',
-        [actor, org, actor + '@example.test', 'Test', at, at],
+        'INSERT INTO users(id,organization_id,email,username,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+        [actor, org, actor + '@example.test', actor, 'Test', at, at],
       );
       await pool.query(
         'INSERT INTO user_branch_access(id,organization_id,user_id,branch_id,created_at,updated_at) VALUES(?,?,?,?,?,?)',

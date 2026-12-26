@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildWebCheckoutRequest, getWebCheckoutGuidance } from './web-checkout.ts';
+import {
+  buildWebCheckoutRequest,
+  getWebCheckoutGuidance,
+  isKitchenPrintOrderReady,
+} from './web-checkout.ts';
 
 const cart = {
   orderType: 'dine_in',
@@ -97,6 +101,32 @@ test('checkout explains configuration, permission and amount blockers', () => {
     getWebCheckoutGuidance({ ...ready, discountNeedsPermission: true }).kind,
     'configuration',
   );
+  assert.equal(getWebCheckoutGuidance({ ...ready, hasModifiers: true }).kind, 'configuration');
   assert.equal(getWebCheckoutGuidance({ ...ready, supportedTax: false }).kind, 'tax');
   assert.equal(getWebCheckoutGuidance({ ...ready, validTotal: false }).kind, 'total');
+});
+
+test('kitchen print readiness never requires delivery details while checkout still requires them', () => {
+  assert.equal(isKitchenPrintOrderReady('delivery', ''), true);
+  assert.equal(isKitchenPrintOrderReady('takeaway', ''), true);
+  assert.equal(isKitchenPrintOrderReady('dine_in', ''), false);
+  assert.equal(isKitchenPrintOrderReady('dine_in', 'table-1'), true);
+  assert.equal(
+    getWebCheckoutGuidance({
+      ...ready,
+      orderType: 'delivery',
+      tableId: '',
+      deliveryComplete: false,
+    })?.kind,
+    'details',
+  );
+  assert.equal(
+    getWebCheckoutGuidance({
+      ...ready,
+      orderType: 'delivery',
+      tableId: '',
+      deliveryComplete: true,
+    }),
+    null,
+  );
 });

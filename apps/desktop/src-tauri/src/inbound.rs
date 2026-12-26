@@ -10,27 +10,45 @@ use uuid::Uuid;
 
 #[path = "inbound_inventory.rs"]
 mod inventory;
+#[path = "inbound_printing.rs"]
+mod printing;
+#[path = "inbound_purchasing.rs"]
+mod purchasing;
+#[path = "inbound_sales.rs"]
+mod sales;
+#[path = "inbound_transfer.rs"]
+mod transfer;
 
-fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(super) fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Missing or invalid {key}"))
 }
-fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(super) fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     let result = text(value, key)?;
     Uuid::parse_str(result).map_err(|_| format!("Invalid {key}"))?;
     Ok(result)
 }
-fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+pub(super) fn optional_text<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     match value.get(key) {
         Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
         _ => Err(format!("Invalid {key}")),
     }
 }
-fn scaled(value: &Value, key: &str, positive: bool) -> Result<i64, String> {
+pub(super) fn optional_id<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => {
+            Uuid::parse_str(s).map_err(|_| format!("Invalid {key}"))?;
+            Ok(Some(s))
+        }
+        _ => Err(format!("Invalid {key}")),
+    }
+}
+pub(super) fn scaled(value: &Value, key: &str, positive: bool) -> Result<i64, String> {
     let n = value
         .get(key)
         .and_then(Value::as_i64)
@@ -41,7 +59,33 @@ fn scaled(value: &Value, key: &str, positive: bool) -> Result<i64, String> {
     }
     Ok(n)
 }
-fn decimal(n: i64) -> String {
+pub(super) fn signed(value: &Value, key: &str) -> Result<i64, String> {
+    let n = value
+        .get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("Invalid {key}"))?;
+    if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&n) {
+        return Err(format!("Out of range {key}"));
+    }
+    Ok(n)
+}
+pub(super) fn optional_i64(value: &Value, key: &str) -> Result<Option<i64>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| format!("Invalid {key}"))?;
+            if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&v) {
+                return Err(format!("Out of range {key}"));
+            }
+            Ok(Some(v))
+        }
+        _ => Err(format!("Invalid {key}")),
+    }
+}
+fn round_half_up_i128(numerator: i128, denominator: i128) -> i128 {
+    (numerator + denominator / 2) / denominator
+}
+pub(super) fn decimal(n: i64) -> String {
     let fraction = format!("{:06}", n % 1_000_000);
     let fraction = fraction.trim_end_matches('0');
     if fraction.is_empty() {
@@ -50,7 +94,12 @@ fn decimal(n: i64) -> String {
         format!("{}.{}", n / 1_000_000, fraction)
     }
 }
-fn reference(tx: &Transaction<'_>, table: &str, org: &str, key: &str) -> Result<(), String> {
+pub(super) fn reference(
+    tx: &Transaction<'_>,
+    table: &str,
+    org: &str,
+    key: &str,
+) -> Result<(), String> {
     // Table names are fixed at each call site.
     let exists: bool = tx
         .query_row(
@@ -64,6 +113,393 @@ fn reference(tx: &Transaction<'_>, table: &str, org: &str, key: &str) -> Result<
             "Missing local {table} reference; provisioning or review is required."
         ));
     }
+    Ok(())
+}
+pub(super) fn check_unit(
+    tx: &Transaction<'_>,
+    org: &str,
+    ingredient_id: &str,
+    base_unit_id: &str,
+) -> Result<(), String> {
+    let actual: String = tx
+        .query_row(
+            "SELECT base_unit_id FROM ingredients WHERE organization_id=?1 AND id=?2",
+            params![org, ingredient_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| "Missing local ingredients reference; provisioning or review is required.")?;
+    if actual != base_unit_id {
+        return Err("Ingredient base unit differs from local catalog.".into());
+    }
+    Ok(())
+}
+pub(super) fn authorized_location(
+    tx: &Transaction<'_>,
+    org: &str,
+    branch: &str,
+    location_id: &str,
+) -> Result<(), String> {
+    let valid: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM stock_locations WHERE organization_id=?1 AND id=?2
+              AND (branch_id=?3 OR (branch_id IS NULL AND location_type='warehouse')))",
+            params![org, location_id, branch],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !valid {
+        return Err("Stock location is outside the authorized branch.".into());
+    }
+    Ok(())
+}
+pub(super) fn ensure_remote_branch(
+    tx: &Transaction<'_>,
+    org: &str,
+    branch_id: &str,
+    at: &str,
+) -> Result<(), String> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT organization_id FROM branches WHERE id=?1",
+            params![branch_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match existing {
+        Some(owner) if owner == org => Ok(()),
+        Some(_) => Err("Branch identity conflicts with another organization.".into()),
+        None => {
+            tx.execute(
+                "INSERT INTO branches(id,organization_id,code,name,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,'Remote branch','inactive',?4,?4)",
+                params![branch_id, org, format!("REMOTE-{}", &branch_id[..8]), at],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+}
+pub(super) fn ensure_remote_device(
+    tx: &Transaction<'_>,
+    org: &str,
+    branch_id: &str,
+    device_id: &str,
+    at: &str,
+) -> Result<(), String> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT organization_id,branch_id FROM devices WHERE id=?1",
+            params![device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match existing {
+        Some((owner, b)) if owner == org && b == branch_id => Ok(()),
+        Some(_) => Err("Origin device identity conflicts with branch or organization.".into()),
+        None => {
+            ensure_remote_branch(tx, org, branch_id, at)?;
+            // Use a unique device_type per remote device so UNIQUE(org,branch,device_type) holds,
+            // and keep status='inactive' so a synced reference can never act as a local device.
+            tx.execute(
+                "INSERT INTO devices(id,organization_id,branch_id,device_code,name,device_type,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,'Synced device',?5,'inactive',?6,?6)",
+                params![
+                    device_id,
+                    org,
+                    branch_id,
+                    format!("REMOTE-{}", &device_id[..8]),
+                    format!("remote:{device_id}"),
+                    at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+}
+pub(super) fn ensure_remote_user(
+    tx: &Transaction<'_>,
+    org: &str,
+    user_id: &str,
+    at: &str,
+) -> Result<(), String> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT organization_id FROM users WHERE id=?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match existing {
+        Some(owner) if owner == org => Ok(()),
+        Some(_) => Err("User identity conflicts with another organization.".into()),
+        None => {
+            tx.execute(
+                "INSERT INTO users(id,organization_id,email,display_name,password_hash,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,'Remote branch user',NULL,'inactive',?4,?4)",
+                params![
+                    user_id,
+                    org,
+                    format!("remote-{}@synced.local", &user_id[..8]),
+                    at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+}
+pub(super) fn balance(
+    tx: &Transaction<'_>,
+    org: &str,
+    location: &str,
+    ingredient: &str,
+) -> Result<(i64, i64, i64), String> {
+    let b: Option<i64> = tx
+        .query_row(
+            "SELECT quantity_scaled FROM inventory_balances WHERE organization_id=?1 AND location_id=?2 AND ingredient_id=?3",
+            params![org, location, ingredient],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let c: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT quantity_scaled,average_cost_scaled,inventory_value_minor FROM inventory_costs WHERE organization_id=?1 AND location_id=?2 AND ingredient_id=?3",
+            params![org, location, ingredient],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match (b, c) {
+        (Some(b), Some((q, w, v))) if b == q => Ok((q, w, v)),
+        (None, None) => Ok((0, 0, 0)),
+        _ => Err("Local inventory balance and cost records disagree.".into()),
+    }
+}
+pub(super) fn enter_projection_context(
+    tx: &Transaction<'_>,
+    org: &str,
+    aggregate: &str,
+    event_type: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO sync_projection_context(organization_id,aggregate_id,event_type) VALUES(?1,?2,?3)",
+        params![org, aggregate, event_type],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+pub(super) fn leave_projection_context(
+    tx: &Transaction<'_>,
+    org: &str,
+    aggregate: &str,
+    event_type: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM sync_projection_context WHERE organization_id=?1 AND aggregate_id=?2 AND event_type=?3",
+        params![org, aggregate, event_type],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_audit_with_id(
+    tx: &Transaction<'_>,
+    org: &str,
+    audit_id: &str,
+    actor: Option<&str>,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    detail: &str,
+    at: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,json(?7),?8,?8,?8)",
+        params![audit_id, org, actor, action, entity_type, entity_id, detail, at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+pub(super) fn committed_inventory_result(
+    p: &Value,
+    movement_id: &str,
+    location_id: &str,
+    ingredient_id: &str,
+    delta: i64,
+) -> Result<(i64, i64, i64, i64), String> {
+    let results = p
+        .get("inventoryResults")
+        .and_then(Value::as_array)
+        .ok_or("Event lacks committed inventoryResults.")?;
+    let matches: Vec<&Value> = results
+        .iter()
+        .filter(|row| row.get("movementId").and_then(Value::as_str) == Some(movement_id))
+        .collect();
+    if matches.len() != 1 {
+        return Err("Committed inventory result is missing or duplicated.".into());
+    }
+    let row = matches[0];
+    if id(row, "stockLocationId")? != location_id || id(row, "ingredientId")? != ingredient_id {
+        return Err("Committed inventory result scope differs from movement.".into());
+    }
+    let after = scaled(row, "quantityAfterScaled", false)?;
+    let before = after
+        .checked_sub(delta)
+        .ok_or("Committed inventory quantity overflow.")?;
+    if before < 0 {
+        return Err("Committed inventory before quantity would be negative.".into());
+    }
+    Ok((
+        before,
+        after,
+        scaled(row, "wacAfterScaled", false)?,
+        scaled(row, "inventoryValueAfterMinor", false)?,
+    ))
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_movement(
+    tx: &Transaction<'_>,
+    org: &str,
+    movement_id: &str,
+    location_id: &str,
+    ingredient_id: &str,
+    delta: i64,
+    cost: i64,
+    source_type: &str,
+    source_id: &str,
+    at: &str,
+    reversal_of_id: Option<&str>,
+    transfer_operation_ref: Option<&str>,
+    expected_before: Option<i64>,
+    expected_after: Option<i64>,
+    expected_wac: Option<i64>,
+    expected_value: Option<i64>,
+    value_delta_override: Option<i64>,
+) -> Result<(), String> {
+    reference(tx, "stock_locations", org, location_id)?;
+    reference(tx, "ingredients", org, ingredient_id)?;
+    if delta == 0 || cost < 0 {
+        return Err("Invalid committed stock movement.".into());
+    }
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM stock_movements WHERE organization_id=?1 AND id=?2)",
+            params![org, movement_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists {
+        return Err("Stock movement identity is already present.".into());
+    }
+    let (before, old_wac, old_value) = balance(tx, org, location_id, ingredient_id)?;
+    let after = before
+        .checked_add(delta)
+        .ok_or("Inventory balance overflow.")?;
+    if after < 0 {
+        return Err("Stock movement would make local balance negative.".into());
+    }
+    if delta < 0
+        && [
+            "sale",
+            "transfer_dispatch",
+            "transfer_receipt",
+            "adjustment",
+            "wastage",
+        ]
+        .contains(&source_type)
+        && old_wac != cost
+    {
+        return Err("Local WAC differs from the committed movement cost.".into());
+    }
+    if let Some(exp_b) = expected_before {
+        if before != exp_b {
+            return Err("Local stock differs from the committed movement; review required.".into());
+        }
+    }
+    if let Some(exp_a) = expected_after {
+        if after != exp_a {
+            return Err("Projected stock differs from the committed result; review required.".into());
+        }
+    }
+    let computed_delta: i64 = match value_delta_override {
+        Some(v) => v,
+        None => {
+            let mag = (delta as i128).abs();
+            let unit_c = if delta < 0 {
+                old_wac as i128
+            } else {
+                cost as i128
+            };
+            let rounded = round_half_up_i128(mag * unit_c, 1_000_000_000_000);
+            let signed_val = if delta < 0 { -rounded } else { rounded };
+            i64::try_from(signed_val).map_err(|_| "Inventory value change overflow.")?
+        }
+    };
+    let next_value = old_value
+        .checked_add(computed_delta)
+        .ok_or("Inventory value overflow.")?;
+    if next_value < 0 {
+        return Err("Stock movement would make inventory value negative.".into());
+    }
+    if let Some(exp_v) = expected_value {
+        if next_value != exp_v {
+            return Err("Projected inventory value differs from committed result.".into());
+        }
+    }
+    let next_wac = match expected_wac {
+        Some(w) => w,
+        None => {
+            if delta > 0 {
+                return Err("Committed incoming WAC is missing.".into());
+            } else if after == 0 {
+                0
+            } else {
+                old_wac
+            }
+        }
+    };
+    tx.execute(
+        "INSERT INTO inventory_balances(id,organization_id,location_id,ingredient_id,quantity_scaled,updated_at)
+         VALUES(lower(hex(randomblob(16))),?1,?2,?3,?4,?5)
+         ON CONFLICT(location_id,ingredient_id) DO UPDATE SET
+         quantity_scaled=excluded.quantity_scaled,updated_at=excluded.updated_at",
+        params![org, location_id, ingredient_id, after, at],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO inventory_costs(id,organization_id,location_id,ingredient_id,quantity_scaled,average_cost_scaled,inventory_value_minor,updated_at)
+         VALUES(lower(hex(randomblob(16))),?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(location_id,ingredient_id) DO UPDATE SET
+         quantity_scaled=excluded.quantity_scaled,average_cost_scaled=excluded.average_cost_scaled,
+         inventory_value_minor=excluded.inventory_value_minor,updated_at=excluded.updated_at",
+        params![org, location_id, ingredient_id, after, next_wac, next_value, at],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO stock_movements(id,organization_id,location_id,ingredient_id,quantity_delta_scaled,
+         unit_cost_scaled,source_type,source_id,occurred_at,reversal_of_id,created_at,updated_at,transfer_operation_ref)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?9,?9,?11)",
+        params![
+            movement_id,
+            org,
+            location_id,
+            ingredient_id,
+            delta,
+            cost,
+            source_type,
+            source_id,
+            at,
+            reversal_of_id,
+            transfer_operation_ref
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 fn fresh(
@@ -108,6 +544,10 @@ fn fresh(
 fn reduce(
     tx: &Transaction<'_>,
     org: &str,
+    branch: &str,
+    event_id: &str,
+    origin_branch: &str,
+    origin_device: &str,
     event_type: &str,
     aggregate: &str,
     p: &Value,
@@ -116,6 +556,36 @@ fn reduce(
     match event_type {
         "inventory.adjustment" | "inventory.wastage" | "inventory_count.finalized" => {
             inventory::reduce(tx, org, event_type, aggregate, p)?;
+        }
+        "order.draft.saved" | "order.finalized" | "order.completed" | "order.voided"
+        | "invoice.issued" => {
+            sales::reduce(tx, org, branch, event_id, origin_device, event_type, aggregate, p)?;
+        }
+        "purchase_order.created"
+        | "purchase_order.approved"
+        | "purchase.received"
+        | "supplier_payment.created"
+        | "supplier_return.finalized" => {
+            purchasing::reduce(tx, org, branch, origin_device, event_type, aggregate, p)?;
+        }
+        t if t.starts_with("transfer.") => {
+            transfer::reduce(
+                tx,
+                org,
+                branch,
+                event_id,
+                origin_branch,
+                origin_device,
+                event_type,
+                aggregate,
+                p,
+            )?;
+        }
+        "printer.configured" => {
+            printing::reduce(tx, org, branch, origin_device, event_type, aggregate, p)?;
+        }
+        t if t.starts_with("printing.") => {
+            printing::reduce(tx, org, branch, origin_device, event_type, aggregate, p)?;
         }
         "customer.create" | "customer.update" => {
             let key = id(s, "id")?;
@@ -257,18 +727,20 @@ fn reduce(
             fresh(tx, "suppliers", org, key, at, creating)?;
             let status = text(p, "status")?;
             tx.execute("INSERT INTO suppliers(id,organization_id,code,name,phone,email,status,category,contact_person,address,
-                tax_registration,notes,payment_terms_days,is_active,created_at,updated_at)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15)
+                tax_registration,notes,payment_terms_days,created_at,updated_at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)
                 ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,phone=excluded.phone,email=excluded.email,
                 status=excluded.status,category=excluded.category,contact_person=excluded.contact_person,address=excluded.address,
                 tax_registration=excluded.tax_registration,notes=excluded.notes,payment_terms_days=excluded.payment_terms_days,
-                is_active=excluded.is_active,updated_at=excluded.updated_at",
+                updated_at=excluded.updated_at",
                 params![key,org,text(p,"code")?,text(p,"name")?,optional_text(p,"phone")?,optional_text(p,"email")?,status,
                     optional_text(p,"category")?,optional_text(p,"contactPerson")?,optional_text(p,"address")?,
                     optional_text(p,"taxRegistration")?,optional_text(p,"notes")?,scaled(p,"paymentTermsDays",false)?,
-                    (status=="active") as i64,at]).map_err(|e| e.to_string())?;
+                    at]).map_err(|e| e.to_string())?;
         }
         _ => {
+            // `recipe.item.created` is intentionally left without a v2 reducer because
+            // recipe items travel atomically inside `recipe.version.created`.
             return Err(format!(
             "No safe desktop reducer is available for {event_type}; the cursor was not advanced."
         ))
@@ -293,31 +765,50 @@ fn apply(
         .as_i64()
         .or_else(|| event["cloud_sequence"].as_str()?.parse().ok())
         .ok_or("Invalid cloud cursor")?;
+    let origin_device = id(p, "deviceId")?;
     if event["payload_version"].as_i64() != Some(2)
         || p["contractVersion"].as_i64() != Some(2)
         || text(p, "organizationId")? != org
-        || id(p, "eventId")? != event_id
-        || id(p, "deviceId")? != text(event, "device_id")?
+        || origin_device != text(event, "device_id")?
         || sequence <= 0
     {
         return Err("Cloud event scope or version differs.".into());
     }
-    // Only organization-wide master data may originate in another branch.
+    if let Some(payload_event_id) = p.get("eventId").filter(|v| !v.is_null()) {
+        if payload_event_id.as_str() != Some(event_id) {
+            return Err("Cloud event identity differs from payload.".into());
+        }
+    }
+    // Organization-wide master data may originate in any branch. Cross-branch
+    // transfer events are allowed only when this branch is source or destination.
     let origin_branch = id(p, "branchId")?;
-    if origin_branch != branch
-        && ![
-            "customer.create",
-            "customer.update",
-            "ingredient.created",
-            "ingredient.updated",
-            "recipe.version.created",
-            "unit_conversion.updated",
-            "supplier.saved",
-        ]
-        .contains(&event_type)
-    {
+    let is_master = [
+        "customer.create",
+        "customer.update",
+        "ingredient.created",
+        "ingredient.updated",
+        "recipe.version.created",
+        "unit_conversion.updated",
+        "supplier.saved",
+    ]
+    .contains(&event_type);
+    let is_branch_transfer = event_type.starts_with("transfer.")
+        && (p.get("sourceBranchId").and_then(Value::as_str) == Some(branch)
+            || p.get("destinationBranchId").and_then(Value::as_str) == Some(branch));
+    if origin_branch != branch && !is_master && !is_branch_transfer {
         return Err("Cloud event is outside this branch.".into());
     }
+    let idempotency_key = p
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            event
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(event_id);
     let hash = hex::encode(Sha256::digest(
         serde_json::to_vec(event).map_err(|e| e.to_string())?,
     ));
@@ -353,11 +844,19 @@ fn apply(
     if cursor != previous || sequence <= cursor {
         return Err("Cloud cursor changed; reload changes.".into());
     }
+    let related_aggregate = match event_type {
+        "invoice.issued" | "transfer.discrepancy.resolved" => {
+            p.get("sourceTransactionId").and_then(Value::as_str)
+        }
+        t if t.starts_with("printing.") => p.get("orderId").and_then(Value::as_str),
+        _ => None,
+    };
     let pending: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE organization_id=?1 AND aggregate_id=?2
-        AND cloud_status<>'applied')",
-            params![org, aggregate],
+            "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE organization_id=?1
+             AND (aggregate_id=?2 OR (?3 IS NOT NULL AND aggregate_id=?3))
+             AND cloud_status<>'applied')",
+            params![org, aggregate, related_aggregate],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
@@ -366,7 +865,17 @@ fn apply(
             "A local change is still awaiting cloud application; review this conflict.".into(),
         );
     }
-    reduce(&tx, org, event_type, aggregate, p)?;
+    reduce(
+        &tx,
+        org,
+        branch,
+        event_id,
+        origin_branch,
+        origin_device,
+        event_type,
+        aggregate,
+        p,
+    )?;
     let at: String = tx
         .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
             r.get(0)
@@ -375,7 +884,7 @@ fn apply(
     tx.execute("INSERT INTO sync_inbox(id,organization_id,device_id,event_id,received_at,created_at,updated_at,
         idempotency_key,payload_hash,event_type,sequence_no,payload_version,status,result_json,processing_state,cloud_sequence,applied_at)
         VALUES(?1,?2,?3,?1,?4,?4,?4,?5,?6,?7,?8,2,'processed',?9,'applied',?10,?4)",
-        params![event_id,org,device,at,text(p,"idempotencyKey")?,hash,event_type,event["sequence_no"].as_i64(),
+        params![event_id,org,device,at,idempotency_key,hash,event_type,event["sequence_no"].as_i64(),
             serde_json::to_string(event).map_err(|e| e.to_string())?,sequence]).map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE sync_download_state SET cloud_cursor=?1,last_download_at=?2,updated_at=?2
@@ -412,6 +921,10 @@ pub fn apply_cloud_change(
         &event,
     )
 }
+
+#[cfg(test)]
+#[path = "inbound_tests.rs"]
+mod inbound_9b3_tests;
 
 #[cfg(test)]
 mod tests {
@@ -593,7 +1106,7 @@ mod tests {
         db.execute("UPDATE sync_outbox SET cloud_status='applied'", [])
             .unwrap();
         let mut unsupported = event();
-        unsupported["event_type"] = json!("order.finalized");
+        unsupported["event_type"] = json!("recipe.item.created");
         assert!(apply(&path, ORG, BRANCH, DEVICE, 0, &unsupported).is_err());
         assert_eq!(
             count(&path, "SELECT cloud_cursor FROM sync_download_state"),

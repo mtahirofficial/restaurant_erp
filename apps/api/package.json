@@ -20,7 +20,7 @@
     "db:sqlite:check": "tsx src/db/cli.ts sqlite check",
     "db:sqlite:recover:018": "tsx src/db/recover-018.ts",
     "auth:create-owner": "tsx src/auth/create-owner.ts",
-    "test": "tsx --test src/db/database.test.ts src/db/mysql-migrate.test.ts src/db/recover-018.test.ts src/auth/auth.test.ts src/sync/sync.test.ts src/sync/materialize.mysql.test.ts src/devices/bootstrap.test.ts src/reports/profit.test.ts src/pos/catalog-availability.test.ts src/pos/load-draft.test.ts src/pos/web-checkout.test.ts src/pos/web-checkout.mysql.test.ts"
+    "test": "tsx --test src/db/database.test.ts src/db/mysql.test.ts src/db/mysql-migrate.test.ts src/db/recover-018.test.ts src/auth/auth.test.ts src/sync/sync.test.ts src/sync/materialize.mysql.test.ts src/devices/bootstrap.test.ts src/reports/profit.test.ts src/pos/catalog-availability.test.ts src/pos/load-draft.test.ts src/pos/save-draft.test.ts src/pos/web-kitchen-print.test.ts src/pos/web-checkout.test.ts src/pos/web-checkout.mysql.test.ts"
   },
   "dependencies": {
     "@restaurant/business-logic": "workspace:*",

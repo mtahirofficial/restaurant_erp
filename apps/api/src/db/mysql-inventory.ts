@@ -357,6 +357,38 @@ export async function adjustMysqlStock(
  * When a caller supplies a transaction connection, it owns commit and rollback.
  * This lets checkout include order creation in the same stock transaction.
  */
+export interface CommittedSaleInventoryData {
+  recipeSnapshots: Array<{
+    id: string;
+    orderItemId: string;
+    recipeId: string;
+    recipeVersion: number;
+    ingredientId: string;
+    quantityScaled: number;
+    unitCostScaled: number;
+    unitCode: string;
+    unitName: string;
+  }>;
+  inventoryMovements: Array<{
+    movementId: string;
+    stockLocationId: string;
+    ingredientId: string;
+    quantityDeltaScaled: number;
+    unitCostScaled: number;
+    sourceType: 'sale';
+    sourceId: string;
+    occurredAt: string;
+  }>;
+  inventoryResults: Array<{
+    movementId: string;
+    stockLocationId: string;
+    ingredientId: string;
+    quantityAfterScaled: number;
+    wacAfterScaled: number;
+    inventoryValueAfterMinor: number;
+  }>;
+}
+
 export async function consumeMysqlSaleIngredients(
   pool: Pool,
   input: {
@@ -365,7 +397,11 @@ export async function consumeMysqlSaleIngredients(
     locationId: string;
     orderId: string;
   },
-  finalizeRelated?: (connection: PoolConnection, at: Date) => Promise<void>,
+  finalizeRelated?: (
+    connection: PoolConnection,
+    at: Date,
+    committed: CommittedSaleInventoryData,
+  ) => Promise<void>,
   transactionConnection?: PoolConnection,
 ): Promise<void> {
   const connection = transactionConnection ?? (await pool.getConnection());
@@ -389,21 +425,26 @@ export async function consumeMysqlSaleIngredients(
       throw new Error('Sale stock location must belong to the order branch');
     const now = new Date();
     const [recipeRows] = await connection.query(
-      `SELECT oi.id AS order_item_id,oi.quantity AS item_quantity,p.product_type,r.id AS recipe_id,r.yield_quantity,
-        ri.ingredient_id,ri.quantity AS recipe_quantity
+      `SELECT oi.id AS order_item_id,oi.quantity AS item_quantity,p.product_type,r.id AS recipe_id,r.version AS recipe_version,r.yield_quantity,
+        ri.ingredient_id,ri.quantity AS recipe_quantity,u.code AS unit_code,u.name AS unit_name
       FROM order_items oi
       JOIN product_variants pv ON pv.id=oi.product_variant_id AND pv.organization_id=oi.organization_id
       JOIN products p ON p.id=pv.product_id AND p.organization_id=oi.organization_id
       LEFT JOIN recipes r ON r.id=(SELECT r2.id FROM recipes r2 WHERE r2.product_variant_id=pv.id
         AND r2.organization_id=oi.organization_id AND r2.status='active' AND r2.effective_at<=? ORDER BY r2.effective_at DESC,r2.version DESC LIMIT 1)
       LEFT JOIN recipe_items ri ON ri.recipe_id=r.id AND ri.organization_id=oi.organization_id
+      LEFT JOIN ingredients ing ON ing.id=ri.ingredient_id AND ing.organization_id=oi.organization_id
+      LEFT JOIN units u ON u.id=ing.base_unit_id AND u.organization_id=oi.organization_id
       WHERE oi.order_id=? AND oi.organization_id=? ORDER BY oi.id,ri.ingredient_id FOR UPDATE`,
       [now, input.orderId, input.organizationId],
     );
     const derivedRequirements: Array<{
       orderItemId: string;
       recipeId: string;
+      recipeVersion: number;
       ingredientId: string;
+      unitCode: string;
+      unitName: string;
       quantity: string;
     }> = [];
     const derivedRows = recipeRows as Array<{
@@ -411,9 +452,12 @@ export async function consumeMysqlSaleIngredients(
       item_quantity: number;
       product_type: string;
       recipe_id: string | null;
+      recipe_version: number | null;
       yield_quantity: string | null;
       ingredient_id: string | null;
       recipe_quantity: string | null;
+      unit_code: string | null;
+      unit_name: string | null;
     }>;
     if (derivedRows.length === 0) throw new Error('Cannot finalize an order without items');
     for (const row of derivedRows) {
@@ -430,7 +474,10 @@ export async function consumeMysqlSaleIngredients(
       derivedRequirements.push({
         orderItemId: row.order_item_id,
         recipeId: row.recipe_id,
+        recipeVersion: Number(row.recipe_version ?? 1),
         ingredientId: row.ingredient_id,
+        unitCode: String(row.unit_code ?? ''),
+        unitName: String(row.unit_name ?? ''),
         quantity: formatScaledDecimal(quantity),
       });
     }
@@ -471,6 +518,11 @@ export async function consumeMysqlSaleIngredients(
       if (!row || parseScaledDecimal(row.quantity) < required)
         throw new Error(`INSUFFICIENT_STOCK:${ingredientId}`);
     }
+    const committed: CommittedSaleInventoryData = {
+      recipeSnapshots: [],
+      inventoryMovements: [],
+      inventoryResults: [],
+    };
     for (const item of derivedRequirements) {
       const row = balances.get(item.ingredientId)!;
       const quantity = parseScaledDecimal(item.quantity);
@@ -479,6 +531,8 @@ export async function consumeMysqlSaleIngredients(
       const valueReduction = paisaValue(quantity, cost);
       const remainingValue = BigInt(row.inventory_value_minor) - valueReduction;
       if (remainingValue < 0n) throw new Error(`INVENTORY_VALUE_MISMATCH:${item.ingredientId}`);
+      const movementId = createRecordId();
+      const recipeSnapshotId = createRecordId();
       await connection.query(
         'UPDATE inventory_balances SET quantity=?,updated_at=? WHERE organization_id=? AND location_id=? AND ingredient_id=?',
         [
@@ -504,7 +558,7 @@ export async function consumeMysqlSaleIngredients(
         `INSERT INTO stock_movements(id,organization_id,location_id,ingredient_id,quantity_delta,unit_cost_paisa,source_type,source_id,occurred_at,created_at,updated_at)
         VALUES(?,?,?,?,?,?,'sale',?,?,?,?)`,
         [
-          createRecordId(),
+          movementId,
           input.organizationId,
           input.locationId,
           item.ingredientId,
@@ -520,7 +574,7 @@ export async function consumeMysqlSaleIngredients(
         `INSERT INTO order_item_recipe_snapshots(id,organization_id,order_item_id,recipe_id,ingredient_id,quantity,unit_cost_paisa,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?)`,
         [
-          createRecordId(),
+          recipeSnapshotId,
           input.organizationId,
           item.orderItemId,
           item.recipeId,
@@ -531,6 +585,35 @@ export async function consumeMysqlSaleIngredients(
           now,
         ],
       );
+      committed.recipeSnapshots.push({
+        id: recipeSnapshotId,
+        orderItemId: item.orderItemId,
+        recipeId: item.recipeId,
+        recipeVersion: item.recipeVersion,
+        ingredientId: item.ingredientId,
+        quantityScaled: Number(quantity),
+        unitCostScaled: Number(cost),
+        unitCode: item.unitCode,
+        unitName: item.unitName,
+      });
+      committed.inventoryMovements.push({
+        movementId,
+        stockLocationId: input.locationId,
+        ingredientId: item.ingredientId,
+        quantityDeltaScaled: Number(-quantity),
+        unitCostScaled: Number(cost),
+        sourceType: 'sale',
+        sourceId: input.orderId,
+        occurredAt: now.toISOString(),
+      });
+      committed.inventoryResults.push({
+        movementId,
+        stockLocationId: input.locationId,
+        ingredientId: item.ingredientId,
+        quantityAfterScaled: Number(remaining),
+        wacAfterScaled: Number(cost),
+        inventoryValueAfterMinor: Number(remainingValue),
+      });
       row.quantity = formatScaledDecimal(remaining);
       row.inventory_value_minor = remainingValue.toString();
     }
@@ -538,7 +621,7 @@ export async function consumeMysqlSaleIngredients(
       "UPDATE orders SET status='finalized',finalized_at=?,updated_at=? WHERE id=? AND status='draft'",
       [now, now, input.orderId],
     );
-    if (finalizeRelated) await finalizeRelated(connection, now);
+    if (finalizeRelated) await finalizeRelated(connection, now, committed);
     if (!transactionConnection) await connection.commit();
   } catch (error) {
     if (!transactionConnection) await connection.rollback();

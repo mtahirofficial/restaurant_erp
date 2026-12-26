@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { getMysqlPool } from '../db/mysql.js';
@@ -213,15 +213,33 @@ async function writeAudit(
   );
 }
 
-/** Update only VITE_POS_DEVICE_ID, retaining other local Vite settings. */
+/**
+ * Update only VITE_POS_DEVICE_ID inside a .env.local file, retaining all other
+ * local Vite settings and refusing to touch .env or symlinked targets.
+ */
 export async function writeDesktopDeviceId(envPath: string, deviceId: string): Promise<void> {
+  if (path.basename(envPath) !== '.env.local') {
+    throw new Error(
+      `Refusing to modify ${path.basename(envPath)}; only .env.local may be updated automatically.`,
+    );
+  }
+  if (/[\r\n\0]/.test(deviceId) || !deviceId.trim()) {
+    throw new Error('Refusing to write an empty or multiline VITE_POS_DEVICE_ID value.');
+  }
   await mkdir(path.dirname(envPath), { recursive: true });
   let contents = '';
+  let exists = false;
   try {
+    const stats = await lstat(envPath);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      throw new Error('Refusing to modify a symlink or non-regular .env.local file.');
+    }
+    exists = true;
     contents = await readFile(envPath, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  const eol = contents.includes('\r\n') ? '\r\n' : '\n';
   const lines = contents ? contents.split(/\r?\n/) : [];
   let replaced = false;
   const updated = lines.flatMap((line) => {
@@ -234,7 +252,14 @@ export async function writeDesktopDeviceId(envPath: string, deviceId: string): P
   });
   if (!replaced) updated.push(`VITE_POS_DEVICE_ID=${deviceId}`);
   while (updated.length && updated.at(-1) === '') updated.pop();
-  const temporaryPath = `${envPath}.tmp`;
-  await writeFile(temporaryPath, `${updated.join('\n')}\n`, { encoding: 'utf8', flag: 'w' });
-  await rename(temporaryPath, envPath);
+  const nextContents = `${updated.join(eol)}${eol}`;
+  if (exists && nextContents === contents) return;
+  const temporaryPath = `${envPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, nextContents, { encoding: 'utf8', flag: 'wx' });
+    await rename(temporaryPath, envPath);
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => undefined);
+    throw error;
+  }
 }

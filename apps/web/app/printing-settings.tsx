@@ -1,8 +1,15 @@
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  buildLoginUrl,
+  currentReturnPath,
+  isAuthStatusError,
+  type AuthFailureReason,
+} from './auth-redirect';
 import { printHtml, printerTestHtml } from './browser-print';
-import { workspaceRequest } from './workspace-data';
+import { csrfToken, workspaceRequest } from './workspace-data';
 
 type Branch = { id: string; name: string };
 type Printer = {
@@ -25,6 +32,7 @@ type History = {
 };
 
 export function PrintingSettings() {
+  const router = useRouter();
   const [permissions, setPermissions] = useState<string[] | null>(null);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [printers, setPrinters] = useState<Printer[]>([]);
@@ -36,6 +44,7 @@ export function PrintingSettings() {
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [authFailure, setAuthFailure] = useState<AuthFailureReason | null>(null);
   const [notice, setNotice] = useState('');
   const canEdit = permissions?.includes('printing.settings') ?? false;
   const canHistory = permissions?.includes('printing.history.view') ?? false;
@@ -43,6 +52,7 @@ export function PrintingSettings() {
   useEffect(() => {
     let live = true;
     setError('');
+    setAuthFailure(null);
     void (async () => {
       const profile = await workspaceRequest('auth/me');
       const access: string[] = profile.user.permissions;
@@ -63,15 +73,28 @@ export function PrintingSettings() {
       setBranch((current) => current || String(config.branches[0]?.id ?? ''));
       if (!settings) setTab('history');
     })().catch((cause: unknown) => {
-      if (live) {
-        setError(cause instanceof Error ? cause.message : 'Could not load printing settings.');
-        setPermissions([]);
+      if (!live) return;
+      if (isAuthStatusError(cause)) {
+        const reason: AuthFailureReason = csrfToken() ? 'expired' : 'required';
+        setPermissions(null);
+        setAuthFailure(reason);
+        setError(
+          reason === 'expired'
+            ? 'Your session has expired. Please sign in again.'
+            : 'Authentication required',
+        );
+        if (reason === 'expired') {
+          router.replace(buildLoginUrl(currentReturnPath(), reason));
+        }
+        return;
       }
+      setError(cause instanceof Error ? cause.message : 'Could not load printing settings.');
+      setPermissions(null);
     });
     return () => {
       live = false;
     };
-  }, [revision]);
+  }, [revision, router]);
 
   function edit(printer: Printer | null) {
     setEditing(printer);
@@ -107,6 +130,18 @@ export function PrintingSettings() {
       setNotice('Printer settings saved.');
       setRevision((n) => n + 1);
     } catch (cause) {
+      if (isAuthStatusError(cause)) {
+        const reason: AuthFailureReason = csrfToken() ? 'expired' : 'required';
+        setPermissions(null);
+        setAuthFailure(reason);
+        setError(
+          reason === 'expired'
+            ? 'Your session has expired. Please sign in again.'
+            : 'Authentication required',
+        );
+        router.replace(buildLoginUrl(currentReturnPath(), reason));
+        return;
+      }
       setError(cause instanceof Error ? cause.message : 'Could not save printer settings.');
     } finally {
       setBusy(false);
@@ -119,6 +154,25 @@ export function PrintingSettings() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not open the print dialog.');
     }
+  }
+  if (permissions === null && (authFailure || error)) {
+    return (
+      <main className="web-pos-loading">
+        <p role="alert">{error}</p>
+        <button
+          type="button"
+          onClick={() => {
+            if (authFailure) {
+              router.replace(buildLoginUrl(currentReturnPath(), authFailure));
+              return;
+            }
+            setRevision((n) => n + 1);
+          }}
+        >
+          Try again
+        </button>
+      </main>
+    );
   }
   return (
     <main className="dashboard printing-settings-page">

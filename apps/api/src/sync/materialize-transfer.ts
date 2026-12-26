@@ -198,7 +198,11 @@ export async function materializeTransfer(ctx: MaterializationContext, p: Data):
     return true;
   }
   if (t === 'transfer.receipt.created') {
-    if (!['dispatched', 'partially_received', 'discrepancy_review'].includes(String(row.status)))
+    if (
+      !['in_transit', 'dispatched', 'partially_received', 'discrepancy_review'].includes(
+        String(row.status),
+      )
+    )
       issue('conflict', 'TRANSFER_STATE', 'The transfer cannot receive stock.');
     if (ctx.branchId !== p.destinationBranchId && p.destinationBranchId != null)
       issue('conflict', 'RECEIPT_SCOPE', 'Receipt must originate at the destination.');

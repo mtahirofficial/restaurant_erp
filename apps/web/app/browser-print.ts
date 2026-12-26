@@ -12,9 +12,9 @@ export function printHtml(html: string, title: string) {
   document.body.appendChild(frame);
   const target = frame.contentWindow,
     doc = frame.contentDocument;
-  if (!target || !doc) {
+  if (!target || !doc || typeof target.print !== 'function') {
     frame.remove();
-    throw new Error('The print document could not be opened.');
+    throw new Error('Browser printing is unavailable in this environment.');
   }
   try {
     doc.open();

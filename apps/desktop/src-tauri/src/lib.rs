@@ -178,6 +178,14 @@ pub fn run() {
             ),
             kind: tauri_plugin_sql::MigrationKind::Up,
         },
+        tauri_plugin_sql::Migration {
+            version: 25,
+            description: "inbound projection guards for sales, purchasing, transfers and printing",
+            sql: include_str!(
+                "../../../../database/sqlite/migrations/025_inbound_projection_guards.sql"
+            ),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
     ];
     tauri::Builder::default()
         .plugin(

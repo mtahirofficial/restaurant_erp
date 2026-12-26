@@ -21,6 +21,8 @@ apps/desktop/src-tauri/gen/
 # Environment variables & secrets
 .env
 .env.*
+*.env
+.envrc
 !.env.example
 apps/api/secrets/
 *.pem

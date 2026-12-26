@@ -338,7 +338,7 @@ export async function acceptEvent(
         scope.deviceId,
         event.eventType,
         event.serialized,
-        event.occurredAt,
+        new Date(event.occurredAt),
         at,
         at,
         scope.branchId,
@@ -393,8 +393,8 @@ export async function acceptEvent(
       [
         contiguous,
         at,
-        event.occurredAt,
-        event.occurredAt,
+        new Date(event.occurredAt),
+        new Date(event.occurredAt),
         at,
         scope.organizationId,
         scope.deviceId,
@@ -691,10 +691,11 @@ syncRouter.get(
           'Cloud cursor must be a non-negative integer',
         );
       const [rows] = await getMysqlPool().query<RowDataPacket[]>(
-        `SELECT a.change_sequence cloud_sequence,e.id,e.event_type,e.aggregate_type,e.aggregate_id,e.sequence_no,e.payload_version,e.payload,e.occurred_at,e.device_id
+        `SELECT a.change_sequence cloud_sequence,e.id,e.event_type,e.aggregate_type,e.aggregate_id,e.sequence_no,e.payload_version,e.payload,e.occurred_at,
+        COALESCE(e.device_id,JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.deviceId'))) device_id
       FROM sync_applied_changes a JOIN sync_events e ON e.organization_id=a.organization_id AND e.id=a.event_id
-      JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
-      WHERE e.organization_id=? AND (e.branch_id=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.sourceBranchId'))=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.destinationBranchId'))=? OR e.event_type IN ('customer.create','customer.update','ingredient.created','ingredient.updated','recipe.version.created','unit_conversion.updated','supplier.saved')) AND e.device_id<>? AND a.change_sequence>? AND i.status='applied' ORDER BY a.change_sequence LIMIT ?`,
+      LEFT JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
+      WHERE e.organization_id=? AND (e.branch_id=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.sourceBranchId'))=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.destinationBranchId'))=? OR e.event_type IN ('customer.create','customer.update','ingredient.created','ingredient.updated','recipe.version.created','unit_conversion.updated','supplier.saved')) AND (e.device_id IS NULL OR e.device_id<>?) AND a.change_sequence>? AND (i.status='applied' OR (e.device_id IS NULL AND e.materialization_status='applied')) ORDER BY a.change_sequence LIMIT ?`,
         [
           scope.organizationId,
           scope.branchId,

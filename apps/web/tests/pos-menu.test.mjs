@@ -66,7 +66,8 @@ test('web POS includes desktop-style order controls and menu data', () => {
   assert.match(html, /T08/);
   assert.match(html, /Sales tax/);
   assert.doesNotMatch(html, /Selection preview/);
-  assert.match(html, /Checkout and saved orders require a registered POS session/);
+  assert.match(html, /Save order/);
+  assert.match(html, /Your account needs order creation and payment permissions/);
 });
 
 test('empty, loading, error and unavailable menu states remain clear', () => {
@@ -82,4 +83,17 @@ test('only authorized users can add products or apply discounts', () => {
   const html = render({ permissions: [] });
   assert.match(html, /class="web-product-card" disabled=""/);
   assert.match(html, /aria-label="Order discount"[^>]*disabled=""/);
+});
+
+test('web kitchen printing depends on branch permission instead of a Desktop POS device', () => {
+  const htmlWithPermission = render({
+    devicePosAvailable: false,
+    permissions: ['pos.order.create', 'printing.kitchen'],
+  });
+  assert.doesNotMatch(htmlWithPermission, /Kitchen printing requires a registered POS session/);
+  const htmlWithoutPermission = render({
+    devicePosAvailable: true,
+    permissions: ['pos.order.create'],
+  });
+  assert.doesNotMatch(htmlWithoutPermission, /Kitchen printing requires a registered POS session/);
 });

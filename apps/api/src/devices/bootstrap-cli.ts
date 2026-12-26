@@ -49,8 +49,10 @@ try {
 
   const result = await bootstrapMainPos(identifier, password, verifyPassword);
   const envPath = fileURLToPath(new URL('../../../desktop/.env.local', import.meta.url));
+  let envUpdated = false;
   try {
     await writeDesktopDeviceId(envPath, result.deviceId);
+    envUpdated = true;
   } catch (error) {
     console.error(
       `Database setup succeeded, but desktop env update failed: ${error instanceof Error ? error.message : 'unknown error'}`,
@@ -65,7 +67,7 @@ try {
       `device ${result.createdDevice ? 'registered' : 'already registered'}.`,
   );
   console.log(`Device UUID: ${result.deviceId}`);
-  console.log('Desktop configuration updated in apps/desktop/.env.local.');
+  if (envUpdated) console.log('Desktop configuration updated in apps/desktop/.env.local.');
 } catch (error) {
   console.error('POS setup failed:', error instanceof Error ? error.message : 'Unknown error');
   process.exitCode = 1;

@@ -9,7 +9,13 @@ import {
   ProductForm,
   RecipeForm,
 } from '../../workspace-forms';
-import { csrfToken, formatMinor, workspaceRequest as call } from '../../workspace-data';
+import {
+  csrfToken,
+  formatMinor,
+  tryRefreshSession,
+  workspaceRequest as call,
+} from '../../workspace-data';
+import { buildLoginUrl, currentReturnPath, isAuthStatusError } from '../../auth-redirect';
 import { PosMenu } from '../../pos-menu';
 import { PrintingSettings } from '../../printing-settings';
 
@@ -77,9 +83,14 @@ export default function AreaPage() {
     setEditingBranch(undefined);
     setEditingUser(undefined);
     void (async () => {
-      const me = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
+      const hadSession = Boolean(csrfToken());
+      let me = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
+      if (me.status === 401 && hadSession) {
+        const refreshed = await tryRefreshSession();
+        if (refreshed) me = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
+      }
       if (me.status === 401) {
-        router.replace('/login');
+        router.replace(buildLoginUrl(currentReturnPath(), hadSession ? 'expired' : 'required'));
         return;
       }
       if (!me.ok) throw new Error('Could not verify your session.');
@@ -118,7 +129,12 @@ export default function AreaPage() {
       }
     })()
       .catch((e) => {
-        if (live) setError(e.message);
+        if (!live) return;
+        if (isAuthStatusError(e)) {
+          router.replace(buildLoginUrl(currentReturnPath(), csrfToken() ? 'expired' : 'required'));
+          return;
+        }
+        setError(e.message);
       })
       .finally(() => {
         if (live) setLoading(false);

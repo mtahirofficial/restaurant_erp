@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { NavigationIcon } from '../../../../packages/ui/src/NavigationIcon';
+import { buildLoginUrl, currentReturnPath } from '../auth-redirect';
+import { csrfToken, tryRefreshSession } from '../workspace-data';
 import { visibleDestinations } from '../workspace-navigation';
 
 const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
@@ -20,29 +22,16 @@ export default function DashboardPage() {
   const [error, setError] = useState('');
   useEffect(() => {
     void (async () => {
-      const csrf = () =>
-        decodeURIComponent(
-          document.cookie
-            .split('; ')
-            .find((part) => part.startsWith('csrf_token='))
-            ?.split('=')
-            .slice(1)
-            .join('=') ?? '',
-        );
+      const hadSession = Boolean(csrfToken());
       let response = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
-      if (response.status === 401) {
-        const token = csrf();
-        if (token) {
-          await fetch(`${api}/api/auth/refresh`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'x-csrf-token': token },
-          });
+      if (response.status === 401 && hadSession) {
+        const refreshed = await tryRefreshSession();
+        if (refreshed) {
           response = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
         }
       }
       if (!response.ok) {
-        router.replace('/login');
+        router.replace(buildLoginUrl(currentReturnPath(), hadSession ? 'expired' : 'required'));
         return;
       }
       const data = await response.json();

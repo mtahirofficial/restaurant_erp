@@ -180,25 +180,27 @@ export function loginThrottleDetails(
 
 authRouter.post('/login', limiter, async (request, response, next) => {
   try {
-    const { identifier, password, organizationCode, branchId, branchCode, deviceId } =
+    const { email, identifier, password, organizationCode, branchId, branchCode, deviceId } =
       request.body ?? {};
+    const rawLogin = typeof email === 'string' && email.trim() ? email : identifier;
+    const isDesktopDeviceLogin =
+      typeof deviceId === 'string' &&
+      deviceId.trim().length > 0 &&
+      typeof organizationCode === 'string' &&
+      organizationCode.trim().length > 0;
     if (
-      typeof identifier !== 'string' ||
-      identifier.length > 191 ||
+      typeof rawLogin !== 'string' ||
+      !rawLogin.trim() ||
+      rawLogin.trim().length > 191 ||
       typeof password !== 'string' ||
       password.length > 1024 ||
-      typeof organizationCode !== 'string' ||
-      organizationCode.length > 191 ||
+      (organizationCode !== undefined &&
+        (typeof organizationCode !== 'string' || organizationCode.length > 191)) ||
       (branchCode !== undefined &&
         (typeof branchCode !== 'string' || branchCode.trim().length > 191))
     )
-      return sendError(
-        response,
-        400,
-        'VALIDATION_ERROR',
-        'Identifier, password and organization code are required',
-      );
-    const normalized = normalizeLogin(identifier),
+      return sendError(response, 400, 'VALIDATION_ERROR', 'Email and password are required');
+    const normalized = normalizeLogin(rawLogin),
       address = request.ip ?? 'unknown',
       at = now();
     const key = secretHash(normalized),
@@ -212,12 +214,22 @@ authRouter.post('/login', limiter, async (request, response, next) => {
       response.setHeader('Retry-After', String(throttle.retryAfterSeconds));
       return sendError(response, 429, 'LOGIN_THROTTLED', throttle.message);
     }
-    const [rows] = await getMysqlPool().query<RowDataPacket[]>(
-      `SELECT u.id,u.organization_id,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
-       FROM users u JOIN organizations o ON o.id=u.organization_id
-       WHERE o.code=? AND (LOWER(u.email)=? OR LOWER(u.username)=?) LIMIT 2`,
-      [organizationCode, normalized, normalized],
-    );
+    // Web email/password login resolves organization strictly from the database by unique email
+    // and ignores any browser-supplied organization_id/organizationCode/role/permissions.
+    // Desktop POS device sign-in keeps explicit organizationCode + device verification.
+    const [rows] = isDesktopDeviceLogin
+      ? await getMysqlPool().query<RowDataPacket[]>(
+          `SELECT u.id,u.organization_id,u.username,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
+           FROM users u JOIN organizations o ON o.id=u.organization_id
+           WHERE o.code=? AND (LOWER(u.email)=? OR LOWER(u.username)=?) LIMIT 2`,
+          [organizationCode.trim(), normalized, normalized],
+        )
+      : await getMysqlPool().query<RowDataPacket[]>(
+          `SELECT u.id,u.organization_id,u.username,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
+           FROM users u JOIN organizations o ON o.id=u.organization_id
+           WHERE LOWER(TRIM(u.email))=? LIMIT 2`,
+          [normalized],
+        );
     const user = rows.length === 1 ? rows[0] : undefined;
     const goodPassword = await verifyPassword(
       user?.password_hash ? String(user.password_hash) : dummyPasswordHash,
@@ -302,13 +314,32 @@ authRouter.post('/login', limiter, async (request, response, next) => {
     );
     const isOwner = roleRows.some((row) => String(row.name).toLowerCase() === 'owner');
     const isCashier = roleRows.some((row) => String(row.name).toLowerCase() === 'cashier');
-    if (!branch && isCashier && !isOwner)
-      return sendError(
-        response,
-        400,
-        'BRANCH_REQUIRED',
-        'Cashier sign-in requires a branch or registered POS device',
+    if (!branch && !isOwner) {
+      const [assignedBranches] = await getMysqlPool().query<RowDataPacket[]>(
+        `SELECT b.id FROM user_branch_access uba
+         JOIN branches b ON b.organization_id=uba.organization_id AND b.id=uba.branch_id
+         WHERE uba.organization_id=? AND uba.user_id=? AND b.status='active'
+         ORDER BY b.created_at, b.code LIMIT 2`,
+        [user.organization_id, user.id],
       );
+      if (assignedBranches.length === 1) {
+        branch = String(assignedBranches[0]!.id);
+      } else if (isCashier && assignedBranches.length === 0) {
+        return sendError(
+          response,
+          403,
+          'BRANCH_DENIED',
+          'User is not assigned to an active branch',
+        );
+      } else if (isCashier) {
+        return sendError(
+          response,
+          400,
+          'BRANCH_REQUIRED',
+          'Cashier sign-in requires a branch or registered POS device',
+        );
+      }
+    }
     if (branch) {
       const [validBranch] = await getMysqlPool().query<RowDataPacket[]>(
         "SELECT id FROM branches WHERE organization_id=? AND id=? AND status='active'",
@@ -1017,6 +1048,13 @@ usersRouter.post('/', requirePermission('users.create'), async (req, res, next) 
       res.status(201).json({ user: await currentUser(req.auth!.org, id) });
     } catch (e) {
       await connection.rollback();
+      if ((e as { code?: string }).code === 'ER_DUP_ENTRY')
+        return sendError(
+          res,
+          409,
+          'USER_EXISTS',
+          'A user with this email or username already exists',
+        );
       if ((e as Error).message === 'BRANCH_DENIED')
         return sendError(res, 403, 'BRANCH_DENIED', 'Branch access denied');
       if ((e as Error).message === 'INVALID_PERMISSION')
@@ -1087,6 +1125,13 @@ usersRouter.patch('/:id', requirePermission('users.update'), async (req, res, ne
       await audit(req.auth!.org, req.auth!.sub, 'users.password.changed', 'user', pathId(req));
     res.json({ user: await currentUser(req.auth!.org, pathId(req)) });
   } catch (e) {
+    if ((e as { code?: string }).code === 'ER_DUP_ENTRY')
+      return sendError(
+        res,
+        409,
+        'USER_EXISTS',
+        'A user with this email or username already exists',
+      );
     return next(e);
   }
 });

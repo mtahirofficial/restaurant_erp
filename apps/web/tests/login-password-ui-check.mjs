@@ -73,13 +73,17 @@ try {
     ),
   );
 
-  // 1. Default state: hidden, compact right-aligned toggle button (not stretched by .auth-card button).
+  // 1. Default state: email/password-only form, hidden password, compact right-aligned toggle button.
   const initial = await evaluate(`(() => {
     const input = document.querySelector('input[name="password"]');
     const btn = document.querySelector('.password-toggle');
     const ir = input.getBoundingClientRect();
     const br = btn.getBoundingClientRect();
     return {
+      hasEmailInput: !!document.querySelector('input[name="email"]'),
+      hasOrgInput: !!document.querySelector('input[name="organizationCode"]'),
+      hasIdentifierInput: !!document.querySelector('input[name="identifier"]'),
+      hasBranchInput: !!document.querySelector('input[name="branchCode"]'),
       inputType: input.type,
       btnType: btn.getAttribute('type'),
       ariaLabel: btn.getAttribute('aria-label'),
@@ -93,6 +97,10 @@ try {
       paddingRight: parseFloat(getComputedStyle(input).paddingRight),
     };
   })()`);
+  assert.equal(initial.hasEmailInput, true, JSON.stringify(initial));
+  assert.equal(initial.hasOrgInput, false, JSON.stringify(initial));
+  assert.equal(initial.hasIdentifierInput, false, JSON.stringify(initial));
+  assert.equal(initial.hasBranchInput, false, JSON.stringify(initial));
   assert.equal(initial.inputType, 'password', JSON.stringify(initial));
   assert.equal(initial.btnType, 'button', JSON.stringify(initial));
   assert.equal(initial.ariaLabel, 'Show password', JSON.stringify(initial));
@@ -122,8 +130,7 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     };
-    setVal(document.querySelector('input[name="organizationCode"]'), 'imr');
-    setVal(document.querySelector('input[name="identifier"]'), 'owner');
+    setVal(document.querySelector('input[name="email"]'), 'owner@staging.test');
     setVal(document.querySelector('input[name="password"]'), ${JSON.stringify(secretValue)});
   })()`);
   await snap('web-login-desktop-hidden.png');

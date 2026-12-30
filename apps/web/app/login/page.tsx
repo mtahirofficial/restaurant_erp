@@ -36,10 +36,8 @@ export default function LoginPage() {
         credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          organizationCode: fields.get('organizationCode'),
-          identifier: fields.get('identifier'),
+          email: fields.get('email'),
           password: fields.get('password'),
-          branchCode: fields.get('branchCode') || undefined,
         }),
       });
       if (!response.ok) {
@@ -73,12 +71,8 @@ export default function LoginPage() {
           </p>
         )}
         <label>
-          Organization code
-          <input name="organizationCode" required autoComplete="organization" />
-        </label>
-        <label>
-          Username or email
-          <input name="identifier" required autoComplete="username" />
+          Email
+          <input name="email" type="email" required autoComplete="email" />
         </label>
         <label htmlFor={passwordId}>
           Password
@@ -131,11 +125,6 @@ export default function LoginPage() {
               )}
             </button>
           </span>
-        </label>
-        <label>
-          Branch code{' '}
-          <span>(leave blank for Owner; branch-scoped users enter their assigned code)</span>
-          <input name="branchCode" autoComplete="off" placeholder="e.g. MAIN" />
         </label>
         {error && (
           <p className="form-error" role="alert">

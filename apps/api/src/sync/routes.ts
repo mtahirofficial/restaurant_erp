@@ -1765,7 +1765,8 @@ syncRouter.get(
           'Invalid snapshot or chunk ID',
         );
       const [rows] = await getMysqlPool().query<RowDataPacket[]>(
-        `SELECT s.snapshot_version,s.schema_version,s.snapshot_digest,s.chunk_count,s.total_bytes,s.expires_at,
+        `SELECT s.organization_id,s.branch_id,s.device_id,s.sync_cursor,
+          s.snapshot_version,s.schema_version,s.snapshot_digest,s.chunk_count,s.total_bytes,s.expires_at,
           c.sequence_no,c.chunk_digest,c.payload,c.byte_length
          FROM sync_provisioning_snapshots s
          JOIN sync_provisioning_chunks c ON c.snapshot_id=s.snapshot_id
@@ -1796,6 +1797,10 @@ syncRouter.get(
         snapshotId,
         snapshotVersion: row.snapshot_version,
         schemaVersion: Number(row.schema_version),
+        organizationId: String(row.organization_id),
+        branchId: String(row.branch_id),
+        deviceId: String(row.device_id),
+        syncCursor: String(row.sync_cursor),
         snapshotDigest: row.snapshot_digest,
         chunkCount: Number(row.chunk_count),
         totalBytes: Number(row.total_bytes),

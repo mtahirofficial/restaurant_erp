@@ -187,3 +187,42 @@ export async function provisionLocalDevice(input: {
     await initializeLocalDatabase();
   }
 }
+
+/**
+ * Automatically installs the initial cloud snapshot on a fresh, unprovisioned Desktop POS.
+ * Never overwrites an already-provisioned database or a database containing local orders/outbox data.
+ */
+export async function ensureDeviceProvisioned(input: {
+  organizationId: string;
+  branchId: string;
+  csrfToken: string;
+  accessToken: string;
+}): Promise<'already_installed' | 'installed' | 'skipped'> {
+  if (!navigator.onLine || !deviceId || !input.branchId || !input.accessToken || !input.csrfToken) {
+    return 'skipped';
+  }
+  const db = await initializeLocalDatabase();
+  const existing = await db.select<{ count: number }[]>(
+    `SELECT COUNT(*) count FROM provisioning_state
+     WHERE organization_id=? AND branch_id=? AND device_id=? AND install_status='installed'`,
+    [input.organizationId, input.branchId, deviceId],
+  );
+  if (Number(existing[0]?.count ?? 0) > 0) return 'already_installed';
+
+  const [orders, outbox, otherState] = await Promise.all([
+    db.select<{ count: number }[]>('SELECT COUNT(*) count FROM orders'),
+    db.select<{ count: number }[]>('SELECT COUNT(*) count FROM sync_outbox'),
+    db.select<{ count: number }[]>('SELECT COUNT(*) count FROM provisioning_state'),
+  ]);
+  if (
+    Number(otherState[0]?.count ?? 0) > 0 ||
+    Number(orders[0]?.count ?? 0) > 0 ||
+    Number(outbox[0]?.count ?? 0) > 0
+  ) {
+    throw new Error(
+      'Local database contains unprovisioned or different-device data; automatic provisioning was stopped to protect local records.',
+    );
+  }
+  await provisionLocalDevice({ ...input, mode: 'fresh' });
+  return 'installed';
+}

@@ -55,6 +55,7 @@ import {
   OrdersPage,
   type ManagementPageName,
 } from './ManagementPages';
+import { ensureDeviceProvisioned } from '../provisioning-client';
 import {
   DESKTOP_SYNC_INTERVAL_MS,
   extractNewCompletedEvents,
@@ -393,6 +394,20 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
         message: options?.manual ? 'Refreshing…' : 'Syncing…',
       }));
       try {
+        let freshlyProvisioned = false;
+        if (grant.permissions.includes('sync.provision') && grant.branchId && accessToken) {
+          const provisionStatus = await ensureDeviceProvisioned({
+            organizationId: grant.organizationId,
+            branchId: grant.branchId,
+            csrfToken,
+            accessToken,
+          });
+          freshlyProvisioned = provisionStatus === 'installed';
+        }
+        if (freshlyProvisioned) {
+          await refresh();
+          setOrdersRefreshKey((current) => current + 1);
+        }
         if (grant.permissions.includes('sync.upload') || grant.permissions.includes('sync.pull')) {
           const summary = await synchronizeOutbox({
             organizationId: grant.organizationId,

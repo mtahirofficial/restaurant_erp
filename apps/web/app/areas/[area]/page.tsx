@@ -9,6 +9,7 @@ import {
   ProductForm,
   RecipeForm,
 } from '../../workspace-forms';
+import { resolveApiBaseUrl } from '../../api-base';
 import {
   csrfToken,
   formatMinor,
@@ -27,7 +28,7 @@ import { SettingsPanel } from '../../settings-panel';
 import { IngredientsEditor, ProductsManagerPanel } from '../../catalog-crud-panel';
 import { RolesManagerPanel, UserAccessModal } from '../../access-crud-panels';
 
-const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+const api = resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
 type Row = Record<string, unknown>;
 const titles: Record<string, string> = {
   users: 'Users',

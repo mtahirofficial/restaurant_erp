@@ -119,3 +119,34 @@ test('unset MYSQL_SSL on explicit local non-production hosts remains allowed wit
     undefined,
   );
 });
+
+test('MYSQL_SSL_SERVERNAME preserves strict verification for loopback SNI TLS and rejects invalid values', () => {
+  assert.deepEqual(
+    resolveMysqlSslConfig({
+      NODE_ENV: 'production',
+      MYSQL_HOST: '127.0.0.1',
+      MYSQL_SSL: 'true',
+      MYSQL_SSL_SERVERNAME: 'db.example.com',
+    }),
+    { servername: 'db.example.com', rejectUnauthorized: true },
+  );
+  assert.throws(
+    () =>
+      resolveMysqlSslConfig({
+        NODE_ENV: 'development',
+        MYSQL_HOST: '127.0.0.1',
+        MYSQL_SSL: 'false',
+        MYSQL_SSL_SERVERNAME: 'db.example.com',
+      }),
+    MysqlConfigurationError,
+  );
+  assert.throws(
+    () =>
+      resolveMysqlSslConfig({
+        NODE_ENV: 'production',
+        MYSQL_HOST: '127.0.0.1',
+        MYSQL_SSL_SERVERNAME: 'bad host/name',
+      }),
+    MysqlConfigurationError,
+  );
+});

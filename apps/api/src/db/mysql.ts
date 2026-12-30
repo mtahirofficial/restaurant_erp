@@ -11,16 +11,21 @@ export class MysqlConfigurationError extends Error {}
 
 export function resolveMysqlSslConfig(
   env: NodeJS.ProcessEnv = process.env,
-): { ca?: string; rejectUnauthorized: true } | undefined {
+): { ca?: string; servername?: string; rejectUnauthorized: true } | undefined {
   const caPath = env.MYSQL_SSL_CA_PATH?.trim();
+  const rawServername = env.MYSQL_SSL_SERVERNAME?.trim();
   const rawSsl = env.MYSQL_SSL?.trim().toLowerCase();
   if (rawSsl !== undefined && rawSsl !== '' && rawSsl !== 'true' && rawSsl !== 'false') {
     throw new MysqlConfigurationError('MYSQL_SSL must be "true" or "false".');
+  }
+  if (rawServername && !/^[a-z0-9.-]+$/i.test(rawServername)) {
+    throw new MysqlConfigurationError('MYSQL_SSL_SERVERNAME must be a valid DNS hostname.');
   }
 
   const host = (env.MYSQL_HOST ?? '').trim().toLowerCase();
   const isLocalHost = LOCAL_MYSQL_HOSTS.has(host);
   const isProduction = (env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
+  const servernameOption = rawServername ? { servername: rawServername } : {};
 
   if (caPath) {
     if (rawSsl === 'false') {
@@ -30,6 +35,7 @@ export function resolveMysqlSslConfig(
     }
     return {
       ca: readFileSync(path.resolve(caPath), 'utf8'),
+      ...servernameOption,
       rejectUnauthorized: true,
     };
   }
@@ -45,11 +51,16 @@ export function resolveMysqlSslConfig(
         'MYSQL_SSL=false is only allowed for local MySQL development hosts (localhost, 127.0.0.1, ::1).',
       );
     }
+    if (rawServername) {
+      throw new MysqlConfigurationError(
+        'MYSQL_SSL=false cannot be combined with MYSQL_SSL_SERVERNAME.',
+      );
+    }
     return undefined;
   }
 
-  if (rawSsl === 'true' || isProduction || !isLocalHost) {
-    return { rejectUnauthorized: true };
+  if (rawSsl === 'true' || isProduction || !isLocalHost || rawServername) {
+    return { ...servernameOption, rejectUnauthorized: true };
   }
 
   // Unset MYSQL_SSL on an explicit local non-production host keeps local development/tests working

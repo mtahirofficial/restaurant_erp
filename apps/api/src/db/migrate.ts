@@ -97,7 +97,31 @@ export async function migrateMysql(pool: Pool, directory: string): Promise<void>
       );
     }
     // Fail closed before recording a running attempt if an allowlisted adapter detects drift.
-    const { statements } = adaptMysqlMigrationStatements(file, rawStatements, engine, version);
+    let ordersDeviceFkName: string | null = null;
+    if (engine === 'mariadb' && file === '019_web_pos_checkout.sql') {
+      const [fkRows] = await pool.query<RowDataPacket[]>(
+        `SELECT DISTINCT CONSTRAINT_NAME AS constraint_name
+         FROM information_schema.key_column_usage
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'orders'
+           AND REFERENCED_TABLE_NAME = 'devices'
+           AND COLUMN_NAME = 'device_id'`,
+      );
+      if (fkRows.length !== 1) {
+        throw new Error(
+          `MariaDB adapter failed closed for ${file}: expected exactly 1 orders.device_id FK referencing devices, found ${fkRows.length}.`,
+        );
+      }
+      ordersDeviceFkName = String(fkRows[0]!.constraint_name);
+    }
+    const { statements } = adaptMysqlMigrationStatements(
+      file,
+      rawStatements,
+      engine,
+      version,
+      undefined,
+      { ordersDeviceFkName },
+    );
     const connection: PoolConnection = await pool.getConnection();
     let statementIndex = 0;
     try {

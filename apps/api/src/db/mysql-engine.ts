@@ -10,10 +10,13 @@ export const MARIADB_STRICT_SQL_MODE =
   'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION';
 
 export const MARIADB_010_ADAPTER_ID = 'mariadb-010-drop-check-to-constraint';
+export const MARIADB_019_ADAPTER_ID = 'mariadb-019-drop-orders-device-fk';
 const MIGRATION_010_FILE = '010_sync_materialization_states.sql';
 const MIGRATION_010_ORIGINAL_STATEMENT = 'ALTER TABLE sync_inbox DROP CHECK chk_sync_inbox_status';
 const MIGRATION_010_MARIADB_STATEMENT =
   'ALTER TABLE sync_inbox DROP CONSTRAINT chk_sync_inbox_status';
+const MIGRATION_019_FILE = '019_web_pos_checkout.sql';
+const MIGRATION_019_FK_CLAUSE = 'DROP FOREIGN KEY orders_ibfk_2,';
 
 export class MysqlEngineDetectionError extends Error {
   constructor(message: string) {
@@ -106,10 +109,16 @@ export interface MigrationAdaptationResult {
   adaptedStatementIndex: number | null;
 }
 
+export interface MigrationAdaptationOptions {
+  ordersDeviceFkName?: string | null;
+}
+
 /**
  * Option C allowlisted MariaDB compatibility adapter.
- * Only transforms the first ALTER TABLE sync_inbox statement in
- * 010_sync_materialization_states.sql on MariaDB, failing closed on any drift.
+ * Handles only:
+ *  - 010_sync_materialization_states.sql stmt 1 (DROP CHECK -> DROP CONSTRAINT)
+ *  - 019_web_pos_checkout.sql stmt 1 (orders device FK name when MariaDB 12+ omits *_ibfk_2)
+ * Fails closed on any drift.
  */
 export function adaptMysqlMigrationStatements(
   file: string,
@@ -117,7 +126,37 @@ export function adaptMysqlMigrationStatements(
   engine: MysqlEngine,
   version: string,
   log: (message: string) => void = (message) => console.warn(message),
+  options: MigrationAdaptationOptions = {},
 ): MigrationAdaptationResult {
+  if (engine === 'mariadb' && file === MIGRATION_019_FILE) {
+    const fkName = options.ordersDeviceFkName?.trim();
+    if (!fkName || fkName === 'orders_ibfk_2') {
+      return { statements, adapterId: null, adaptedStatementIndex: null };
+    }
+    if (!/^[A-Za-z0-9_$]+$/.test(fkName)) {
+      throw new Error(
+        `MariaDB adapter ${MARIADB_019_ADAPTER_ID} failed closed for ${file}: unsafe FK constraint name.`,
+      );
+    }
+    if (statements.length < 1 || !statements[0]!.includes(MIGRATION_019_FK_CLAUSE)) {
+      throw new Error(
+        `MariaDB adapter ${MARIADB_019_ADAPTER_ID} failed closed for ${file}: ` +
+          'statement 1 does not match the exact allowlisted DROP FOREIGN KEY clause.',
+      );
+    }
+    const adapted = [...statements];
+    adapted[0] = statements[0]!.replace(MIGRATION_019_FK_CLAUSE, `DROP FOREIGN KEY \`${fkName}\`,`);
+    log(
+      `[migrate] engine=${engine} version=${version} adapter=${MARIADB_019_ADAPTER_ID} ` +
+        `file=${file} statement=1 fk=${fkName}`,
+    );
+    return {
+      statements: adapted,
+      adapterId: MARIADB_019_ADAPTER_ID,
+      adaptedStatementIndex: 1,
+    };
+  }
+
   if (engine !== 'mariadb' || file !== MIGRATION_010_FILE) {
     return { statements, adapterId: null, adaptedStatementIndex: null };
   }

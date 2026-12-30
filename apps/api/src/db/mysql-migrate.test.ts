@@ -463,3 +463,45 @@ test('attachStrictSqlMode initializes new connections once, reuses them, and des
   );
   assert.equal(destroyed, 1);
 });
+
+test('Option C adapter rewrites migration 019 orders device FK on MariaDB 12+ and leaves MySQL unchanged', () => {
+  const original = [
+    'ALTER TABLE orders\n  DROP FOREIGN KEY orders_ibfk_2,\n  MODIFY COLUMN device_id CHAR(36) NULL;',
+  ];
+  const mysqlOut = adaptMysqlMigrationStatements(
+    '019_web_pos_checkout.sql',
+    original,
+    'mysql',
+    '8.4.7',
+    () => undefined,
+    { ordersDeviceFkName: '2' },
+  );
+  assert.equal(mysqlOut.adapterId, null);
+  assert.deepEqual(mysqlOut.statements, original);
+
+  const logs: string[] = [];
+  const mariaOut = adaptMysqlMigrationStatements(
+    '019_web_pos_checkout.sql',
+    original,
+    'mariadb',
+    '12.3.4-MariaDB-log',
+    (msg) => logs.push(msg),
+    { ordersDeviceFkName: '2' },
+  );
+  assert.equal(mariaOut.adapterId, 'mariadb-019-drop-orders-device-fk');
+  assert.match(mariaOut.statements[0]!, /DROP FOREIGN KEY `2`,/);
+  assert.equal(logs.length, 1);
+
+  assert.throws(
+    () =>
+      adaptMysqlMigrationStatements(
+        '019_web_pos_checkout.sql',
+        original,
+        'mariadb',
+        '12.3.4-MariaDB-log',
+        () => undefined,
+        { ordersDeviceFkName: 'bad;drop' },
+      ),
+    /failed closed/,
+  );
+});

@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { timingSafeEqual } from 'node:crypto';
 import nodemailer from 'nodemailer';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import type { RowDataPacket } from 'mysql2';
 import type { PoolConnection } from 'mysql2/promise';
 import { getMysqlPool, MysqlConfigurationError } from '../db/mysql.js';
@@ -39,6 +39,25 @@ const limiter = rateLimit({
       error: {
         code: 'RATE_LIMITED',
         message: 'Too many authentication requests; try again later',
+      },
+    }),
+});
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: 60,
+  keyGenerator: (request) => {
+    const token = request.cookies?.refresh_token;
+    return typeof token === 'string' && token.length > 0
+      ? `refresh:tok:${tokenHash(token)}`
+      : `refresh:ip:${ipKeyGenerator(request.ip ?? '127.0.0.1')}`;
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (_request, response) =>
+    response.status(429).json({
+      error: {
+        code: 'RATE_LIMITED',
+        message: 'Too many session refresh requests; try again later',
       },
     }),
 });
@@ -583,7 +602,7 @@ authRouter.post('/offline-grant', csrfGuard, authenticate, async (request, respo
     return next(error);
   }
 });
-authRouter.post('/refresh', limiter, csrfGuard, async (request, response, next) => {
+authRouter.post('/refresh', refreshLimiter, csrfGuard, async (request, response, next) => {
   try {
     const desktopClient = request.get('x-pos-client') === 'tauri';
     const token = request.cookies?.refresh_token;

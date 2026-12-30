@@ -1,4 +1,5 @@
 import { initializeLocalDatabase } from './database';
+import { getPairedDeviceId } from './device-config';
 import {
   decryptOfflineAuthorizationCache,
   validateOfflineAuthorizationGrant,
@@ -15,12 +16,12 @@ export type CachedAuth = {
 };
 type CachePayload = Omit<CachedAuth, 'grant' | 'accessToken'> & { signedGrant: string };
 const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:4000';
-const deviceId = import.meta.env.VITE_POS_DEVICE_ID ?? '';
 const publicKey = import.meta.env.VITE_AUTH_OFFLINE_PUBLIC_KEY ?? '';
 const fromBase64Url = (value: string) =>
   Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0));
 
 export async function verifyOfflineGrant(compact: string): Promise<OfflineGrant> {
+  const deviceId = getPairedDeviceId();
   if (!publicKey || !deviceId)
     throw new Error('Offline authentication is not configured for this POS device.');
   const [payloadPart, signaturePart] = compact.split('.');
@@ -54,20 +55,18 @@ export class ApiUnavailableError extends Error {
   }
 }
 
-export async function signIn(input: {
-  organizationCode: string;
-  identifier: string;
-  password: string;
-}) {
+export async function signIn(input: { email: string; password: string }) {
+  const deviceId = getPairedDeviceId();
   if (!deviceId)
-    throw new Error('Set VITE_POS_DEVICE_ID to the registered device ID before signing in.');
+    throw new Error('Pair this POS device with a registered Device ID before signing in.');
+  const email = input.email.trim();
   let response: Response;
   try {
     response = await fetch(`${apiUrl}/api/auth/login`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json', 'x-pos-client': 'tauri' },
-      body: JSON.stringify({ ...input, deviceId }),
+      body: JSON.stringify({ email, password: input.password, deviceId }),
     });
   } catch {
     throw new ApiUnavailableError();
@@ -81,25 +80,26 @@ export async function signIn(input: {
     typeof data.session?.accessToken !== 'string'
   )
     throw new Error('The API did not provide the desktop session credentials.');
-  // The API is authoritative while online. Do not make successful authentication
-  // depend on a SQL plugin write; keep the signed grant only in memory for this session.
+  // The API is authoritative while online. Verify the signed grant matches this paired device
+  // and derive organization, branch, role and permissions strictly from the verified grant.
   const grant = await verifyOfflineGrant(data.offlineGrant);
-  if (grant.organizationCode.toLowerCase() !== input.organizationCode.toLowerCase())
-    throw new Error('The API authorization belongs to a different organization.');
   return {
     grant,
     csrfToken: data.session.csrfToken,
-    organizationCode: input.organizationCode,
-    identifier: input.identifier,
+    organizationCode: grant.organizationCode,
+    identifier: email,
     accessToken: data.session.accessToken,
   };
 }
 
 export async function restoreOfflineGrant(input: {
-  organizationCode: string;
-  identifier: string;
+  email: string;
   password: string;
+  organizationCode?: string;
 }): Promise<CachedAuth | null> {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return null;
+  const email = input.email.trim();
   const database = await initializeLocalDatabase();
   const rows = await database.select<{ ciphertext: string; salt: string; iv: string }[]>(
     'SELECT ciphertext,salt,iv FROM offline_auth_cache WHERE device_id=?',
@@ -107,29 +107,31 @@ export async function restoreOfflineGrant(input: {
   );
   if (!rows.length) return null;
   const payload = await decryptOfflineAuthorizationCache<CachePayload>(rows[0]!, input.password);
-  if (
-    payload.organizationCode.toLowerCase() !== input.organizationCode.toLowerCase() ||
-    payload.identifier.toLowerCase() !== input.identifier.toLowerCase()
-  )
+  if (payload.identifier.toLowerCase() !== email.toLowerCase())
     throw new Error('These credentials do not match the previously cached POS account.');
   const grant = await verifyOfflineGrant(payload.signedGrant);
-  if (grant.organizationCode.toLowerCase() !== input.organizationCode.toLowerCase())
+  if (
+    input.organizationCode &&
+    grant.organizationCode.toLowerCase() !== input.organizationCode.toLowerCase()
+  )
     throw new Error('The offline grant belongs to a different organization.');
   if (
-    input.identifier.toLowerCase() !== grant.username.toLowerCase() &&
-    input.identifier.toLowerCase() !== grant.email.toLowerCase()
+    email.toLowerCase() !== grant.username.toLowerCase() &&
+    email.toLowerCase() !== grant.email.toLowerCase()
   )
     throw new Error('These credentials do not match the user in the cached authorization.');
   return {
     grant,
     csrfToken: payload.csrfToken,
-    organizationCode: input.organizationCode,
-    identifier: input.identifier,
+    organizationCode: grant.organizationCode,
+    identifier: email,
     accessToken: null,
   };
 }
 
 export async function clearCachedGrant() {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return;
   const database = await initializeLocalDatabase();
   await database.execute('DELETE FROM offline_auth_cache WHERE device_id=?', [deviceId]);
 }

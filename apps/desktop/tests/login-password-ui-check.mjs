@@ -11,6 +11,7 @@ const profile = await mkdtemp(path.join(tmpdir(), 'pos-login-password-'));
 const server = await createServer({
   root,
   configFile: false,
+  envDir: profile,
   cacheDir: path.join(profile, 'vite-cache'),
   server: { host: '127.0.0.1', port: 0 },
   plugins: [
@@ -122,7 +123,48 @@ try {
     (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value;
 
   await send('Page.navigate', { url: `http://127.0.0.1:${port}/login-password-check` });
+  await until(() => evaluate('!!document.querySelector(\'input[name="deviceId"]\')'));
+
+  // 0. Fresh unpaired state: shows device pairing screen, no org code or login inputs yet.
+  const pairingCheck = await evaluate(`(() => ({
+    hasEmail: !!document.querySelector('input[name="email"]'),
+    hasOrgCode: !!document.querySelector('input[name="organizationCode"]'),
+    hasDeviceInput: !!document.querySelector('input[name="deviceId"]'),
+  }))()`);
+  assert.deepEqual(pairingCheck, { hasEmail: false, hasOrgCode: false, hasDeviceInput: true });
+
+  // Invalid Device ID shows inline error.
+  await evaluate(`(() => {
+    const el = document.querySelector('input[name="deviceId"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'not-a-uuid');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.login-form').requestSubmit();
+  })()`);
+  await until(() => evaluate('!!document.querySelector(\'[role="alert"]\')'));
+
+  // Valid Device ID transitions to email/password-only staff login.
+  await evaluate(`(() => {
+    const el = document.querySelector('input[name="deviceId"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, '89bca3cd-aa2f-46b1-b059-083323ccef1e');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.login-form').requestSubmit();
+  })()`);
   await until(() => evaluate('!!document.querySelector(\'input[name="password"]\')'));
+
+  const loginFields = await evaluate(`(() => ({
+    hasEmail: !!document.querySelector('input[name="email"][type="email"]'),
+    hasOrgCode: !!document.querySelector('input[name="organizationCode"]'),
+    hasIdentifier: !!document.querySelector('input[name="identifier"]'),
+    hasBranchSelect: !!document.querySelector('select'),
+    deviceLabel: document.querySelector('.login-device-bar span')?.textContent?.trim(),
+  }))()`);
+  assert.deepEqual(loginFields, {
+    hasEmail: true,
+    hasOrgCode: false,
+    hasIdentifier: false,
+    hasBranchSelect: false,
+    deviceLabel: 'Device 89BCA3CD',
+  });
 
   // 1. Default state: hidden, accessible button attributes, right-side positioning.
   const initial = await evaluate(`(() => {
@@ -161,8 +203,7 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     };
-    setVal(document.querySelector('input[name="organizationCode"]'), 'imr');
-    setVal(document.querySelector('input[name="identifier"]'), 'cashier');
+    setVal(document.querySelector('input[name="email"]'), 'cashier@staging.test');
     setVal(document.querySelector('input[name="password"]'), ${JSON.stringify(secretValue)});
   })()`);
   const screenshotDir = process.env.LOGIN_UI_SCREENSHOT_DIR;
@@ -277,9 +318,7 @@ try {
   await evaluate("document.querySelector('.login-form').requestSubmit()");
   await until(() => evaluate("!!document.querySelector('#signed-in-pos')"));
   const calls = await evaluate('window.__loginCalls');
-  assert.deepEqual(calls, [
-    { organizationCode: 'imr', identifier: 'cashier', password: secretValue },
-  ]);
+  assert.deepEqual(calls, [{ email: 'cashier@staging.test', password: secretValue }]);
   await evaluate("document.querySelector('#signed-in-pos button').click()");
   await until(() => evaluate('!!document.querySelector(\'input[name="password"]\')'));
   const afterLogout = await evaluate(
@@ -287,8 +326,17 @@ try {
   );
   assert.deepEqual(afterLogout, { type: 'password', pressed: 'false' });
 
+  // 6. Change device + cancel returns to staff login without losing paired device.
+  await evaluate("document.querySelector('.login-link-button').click()");
+  await until(() => evaluate('!!document.querySelector(\'input[name="deviceId"]\')'));
+  await evaluate(`(() => {
+    const cancel = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Cancel');
+    cancel.click();
+  })()`);
+  await until(() => evaluate('!!document.querySelector(\'input[name="email"]\')'));
+
   console.log(
-    'Login password toggle UI checks passed (desktop + 360px mobile + login + logout reset).',
+    'Login password toggle & device pairing UI checks passed (pairing + email-only + 360px mobile + login + logout reset).',
   );
 } finally {
   socket?.close();

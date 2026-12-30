@@ -4,9 +4,9 @@ import {
   initializeLocalDatabase,
   resumeLocalDatabaseAfterProvisioning,
 } from './database';
+import { getPairedDeviceId } from './device-config';
 
 const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:4000';
-const deviceId = import.meta.env.VITE_POS_DEVICE_ID ?? '';
 interface SnapshotManifest {
   snapshotId: string;
   snapshotVersion: string;
@@ -153,8 +153,9 @@ export async function provisionLocalDevice(input: {
   accessToken: string;
   mode: 'fresh' | 'replacement';
 }) {
+  const deviceId = getPairedDeviceId();
   if (!navigator.onLine) throw new Error('Connect this device to the ERP API to provision it.');
-  if (!deviceId) throw new Error('VITE_POS_DEVICE_ID is required for provisioning.');
+  if (!deviceId) throw new Error('Pair this POS device before provisioning.');
   const manifest = await requestJson<SnapshotManifest>(
     `${apiUrl}/api/sync/provisioning/snapshot`,
     input.accessToken,
@@ -198,6 +199,7 @@ export async function ensureDeviceProvisioned(input: {
   csrfToken: string;
   accessToken: string;
 }): Promise<'already_installed' | 'installed' | 'skipped'> {
+  const deviceId = getPairedDeviceId();
   if (!navigator.onLine || !deviceId || !input.branchId || !input.accessToken || !input.csrfToken) {
     return 'skipped';
   }

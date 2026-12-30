@@ -197,16 +197,22 @@ export function loginThrottleDetails(
   };
 }
 
+export function resolveLoginLookupMode(input: {
+  deviceId?: unknown;
+  organizationCode?: unknown;
+}): 'legacy_desktop' | 'email' {
+  const hasDeviceId = typeof input.deviceId === 'string' && input.deviceId.trim().length > 0;
+  const hasOrganizationCode =
+    typeof input.organizationCode === 'string' && input.organizationCode.trim().length > 0;
+  return hasDeviceId && hasOrganizationCode ? 'legacy_desktop' : 'email';
+}
+
 authRouter.post('/login', limiter, async (request, response, next) => {
   try {
     const { email, identifier, password, organizationCode, branchId, branchCode, deviceId } =
       request.body ?? {};
     const rawLogin = typeof email === 'string' && email.trim() ? email : identifier;
-    const isDesktopDeviceLogin =
-      typeof deviceId === 'string' &&
-      deviceId.trim().length > 0 &&
-      typeof organizationCode === 'string' &&
-      organizationCode.trim().length > 0;
+    const lookupMode = resolveLoginLookupMode({ deviceId, organizationCode });
     if (
       typeof rawLogin !== 'string' ||
       !rawLogin.trim() ||
@@ -215,6 +221,9 @@ authRouter.post('/login', limiter, async (request, response, next) => {
       password.length > 1024 ||
       (organizationCode !== undefined &&
         (typeof organizationCode !== 'string' || organizationCode.length > 191)) ||
+      (deviceId !== undefined &&
+        deviceId !== null &&
+        (typeof deviceId !== 'string' || deviceId.trim().length > 191)) ||
       (branchCode !== undefined &&
         (typeof branchCode !== 'string' || branchCode.trim().length > 191))
     )
@@ -233,22 +242,23 @@ authRouter.post('/login', limiter, async (request, response, next) => {
       response.setHeader('Retry-After', String(throttle.retryAfterSeconds));
       return sendError(response, 429, 'LOGIN_THROTTLED', throttle.message);
     }
-    // Web email/password login resolves organization strictly from the database by unique email
-    // and ignores any browser-supplied organization_id/organizationCode/role/permissions.
-    // Desktop POS device sign-in keeps explicit organizationCode + device verification.
-    const [rows] = isDesktopDeviceLogin
-      ? await getMysqlPool().query<RowDataPacket[]>(
-          `SELECT u.id,u.organization_id,u.username,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
-           FROM users u JOIN organizations o ON o.id=u.organization_id
-           WHERE o.code=? AND (LOWER(u.email)=? OR LOWER(u.username)=?) LIMIT 2`,
-          [organizationCode.trim(), normalized, normalized],
-        )
-      : await getMysqlPool().query<RowDataPacket[]>(
-          `SELECT u.id,u.organization_id,u.username,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
-           FROM users u JOIN organizations o ON o.id=u.organization_id
-           WHERE LOWER(TRIM(u.email))=? LIMIT 2`,
-          [normalized],
-        );
+    // Web and paired Desktop email/password login resolve organization strictly from the database
+    // by unique email and ignore any client-supplied organization/role/permissions.
+    // Legacy Desktop login (organizationCode + identifier + deviceId) remains supported.
+    const [rows] =
+      lookupMode === 'legacy_desktop'
+        ? await getMysqlPool().query<RowDataPacket[]>(
+            `SELECT u.id,u.organization_id,u.username,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
+             FROM users u JOIN organizations o ON o.id=u.organization_id
+             WHERE o.code=? AND (LOWER(u.email)=? OR LOWER(u.username)=?) LIMIT 2`,
+            [organizationCode.trim(), normalized, normalized],
+          )
+        : await getMysqlPool().query<RowDataPacket[]>(
+            `SELECT u.id,u.organization_id,u.username,u.password_hash,u.status,u.failed_login_attempts,u.locked_until,o.code organization_code
+             FROM users u JOIN organizations o ON o.id=u.organization_id
+             WHERE LOWER(TRIM(u.email))=? LIMIT 2`,
+            [normalized],
+          );
     const user = rows.length === 1 ? rows[0] : undefined;
     const goodPassword = await verifyPassword(
       user?.password_hash ? String(user.password_hash) : dummyPasswordHash,
@@ -282,6 +292,14 @@ authRouter.post('/login', limiter, async (request, response, next) => {
           String(user.id),
         );
       }
+      if (user && goodPassword && user.status !== 'active') {
+        return sendError(
+          response,
+          401,
+          'ACCOUNT_INACTIVE',
+          'This account is inactive. Contact your administrator.',
+        );
+      }
       return sendError(
         response,
         401,
@@ -310,14 +328,20 @@ authRouter.post('/login', limiter, async (request, response, next) => {
         return sendError(response, 403, 'BRANCH_DENIED', 'Branch ID and code do not match');
       branch = resolvedBranch;
     }
-    const device: string | null = typeof deviceId === 'string' ? deviceId : null;
+    const device: string | null =
+      typeof deviceId === 'string' && deviceId.trim().length > 0 ? deviceId.trim() : null;
     if (device) {
       const [deviceRows] = await getMysqlPool().query<RowDataPacket[]>(
         "SELECT branch_id FROM devices WHERE organization_id=? AND id=? AND status='active'",
         [user.organization_id, device],
       );
       if (!deviceRows[0])
-        return sendError(response, 401, 'DEVICE_INVALID', 'Device is not registered or active');
+        return sendError(
+          response,
+          401,
+          'DEVICE_INVALID',
+          'This device is not authorized for your organization or is inactive.',
+        );
       if (branch && branch !== deviceRows[0].branch_id)
         return sendError(response, 403, 'BRANCH_DENIED', 'Device is registered to another branch');
       branch = String(deviceRows[0].branch_id);

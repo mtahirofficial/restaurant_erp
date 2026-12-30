@@ -9,12 +9,16 @@ import {
   ApiUnavailableError,
   type CachedAuth,
 } from './auth';
+import { getPairedDeviceId, setPairedDeviceId, shortDeviceLabel } from './device-config';
 import { PosApp } from './pos/PosApp';
 import './style.css';
 
 function App() {
   const [desktopRuntime, setDesktopRuntime] = React.useState(() => isTauri());
-  const [message, setMessage] = React.useState('Sign in through the ERP API.');
+  const [pairedDeviceId, setPairedDeviceIdState] = React.useState(() => getPairedDeviceId());
+  const [editingDevice, setEditingDevice] = React.useState(false);
+  const [deviceError, setDeviceError] = React.useState('');
+  const [message, setMessage] = React.useState('Sign in with your staff email and password.');
   const [cached, setCached] = React.useState<CachedAuth | null>(null);
   const sessionRef = React.useRef<CachedAuth | null>(null);
   const signedIn = !!cached;
@@ -39,7 +43,9 @@ function App() {
   const submitInFlightRef = React.useRef(false);
   const [error, setError] = React.useState('');
   const [showPassword, setShowPassword] = React.useState(false);
+  const emailId = React.useId();
   const passwordId = React.useId();
+  const deviceInputId = React.useId();
   React.useEffect(() => {
     if (!isTauri()) {
       setDesktopRuntime(false);
@@ -88,6 +94,21 @@ function App() {
     return () => window.clearInterval(timer);
   }, [cached]);
 
+  function submitDevicePairing(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setDeviceError('');
+    const fields = new FormData(event.currentTarget);
+    try {
+      const saved = setPairedDeviceId(String(fields.get('deviceId') ?? ''));
+      setPairedDeviceIdState(saved);
+      setEditingDevice(false);
+      setError('');
+      setMessage('Device paired. Sign in with your staff email and password.');
+    } catch (cause) {
+      setDeviceError(cause instanceof Error ? cause.message : 'Enter a valid Device ID.');
+    }
+  }
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitInFlightRef.current) return;
@@ -96,9 +117,8 @@ function App() {
     setError('');
     const fields = new FormData(event.currentTarget);
     const credentials = {
-      organizationCode: String(fields.get('organizationCode')),
-      identifier: String(fields.get('identifier')),
-      password: String(fields.get('password')),
+      email: String(fields.get('email') ?? '').trim(),
+      password: String(fields.get('password') ?? ''),
     };
     try {
       if (!navigator.onLine) throw new ApiUnavailableError();
@@ -146,6 +166,55 @@ function App() {
       />
     );
 
+  if (!pairedDeviceId || editingDevice)
+    return (
+      <main className="login-shell">
+        <section className="login-panel">
+          <div className="brand-mark">R</div>
+          <p className="eyebrow">DEVICE SETUP</p>
+          <h1>Pair this POS device</h1>
+          <p className="muted">
+            Enter the registered Device ID provided by your restaurant owner. Staff will sign in
+            with email and password after pairing.
+          </p>
+          <form className="login-form" onSubmit={submitDevicePairing}>
+            <label htmlFor={deviceInputId}>
+              Device ID
+              <input
+                id={deviceInputId}
+                name="deviceId"
+                defaultValue={pairedDeviceId}
+                placeholder="Enter registered Device ID"
+                required
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            {deviceError && (
+              <p role="alert" className="error-banner">
+                {deviceError}
+              </p>
+            )}
+            <button type="submit" className="button button-primary button-wide">
+              Save device &amp; continue
+            </button>
+            {pairedDeviceId && (
+              <button
+                type="button"
+                className="button button-secondary button-wide"
+                onClick={() => {
+                  setDeviceError('');
+                  setEditingDevice(false);
+                }}
+              >
+                Cancel
+              </button>
+            )}
+          </form>
+        </section>
+      </main>
+    );
+
   return (
     <main className="login-shell">
       <section className="login-panel">
@@ -154,13 +223,9 @@ function App() {
         <h1>Welcome back</h1>
         <p className="muted">{message}</p>
         <form className="login-form" onSubmit={submit}>
-          <label>
-            Organization code
-            <input name="organizationCode" required autoComplete="organization" />
-          </label>
-          <label>
-            Username or email
-            <input name="identifier" required autoComplete="username" />
+          <label htmlFor={emailId}>
+            Email
+            <input id={emailId} name="email" type="email" required autoComplete="email" />
           </label>
           <label htmlFor={passwordId}>
             Password
@@ -223,6 +288,22 @@ function App() {
             {busy ? 'Signing in…' : 'Sign in to POS'}
           </button>
         </form>
+        <div className="login-device-bar">
+          <span title={`Paired device ID: ${pairedDeviceId}`}>
+            Device {shortDeviceLabel(pairedDeviceId)}
+          </span>
+          <button
+            type="button"
+            className="login-link-button"
+            onClick={() => {
+              setDeviceError('');
+              setError('');
+              setEditingDevice(true);
+            }}
+          >
+            Change device
+          </button>
+        </div>
         <p className="login-footnote">
           <span className={navigator.onLine ? 'status-dot online' : 'status-dot offline'} />
           {navigator.onLine ? 'API connection available' : 'Connect to the ERP API to sign in'}

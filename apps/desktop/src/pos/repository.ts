@@ -1,5 +1,6 @@
 import { createRecordId } from './runtime-id';
 import { initializeLocalDatabase } from '../database';
+import { getPairedDeviceId } from '../device-config';
 import {
   calculatePosTotals,
   formatScaledDecimal,
@@ -8,7 +9,6 @@ import {
 import type { OfflineGrant } from '../auth';
 import type { CustomerInvoiceSnapshot } from '@restaurant/business-logic';
 
-const deviceId = import.meta.env.VITE_POS_DEVICE_ID ?? '';
 const now = () => new Date().toISOString();
 const id = createRecordId;
 const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:4000';
@@ -18,7 +18,7 @@ function assertPermission(grant: OfflineGrant, permission: string) {
     throw new Error(`You do not have ${permission} permission.`);
   if (!grant.branchId || !grant.branches.some((branch) => branch.id === grant.branchId))
     throw new Error('This POS session is not assigned to an authorized branch.');
-  if (!deviceId) throw new Error('This POS device has not been configured.');
+  if (!getPairedDeviceId()) throw new Error('This POS device has not been paired yet.');
 }
 
 function safeInteger(value: bigint, label: string) {
@@ -229,7 +229,7 @@ async function loadPosDataLocal(grant: OfflineGrant) {
      JOIN stock_locations l ON l.organization_id=b.organization_id AND l.branch_id=b.id
      WHERE o.id=? AND b.id=? AND d.id=? AND d.status='active' AND b.status='active'
        AND o.status='active' AND l.location_type='branch' AND l.status='active' LIMIT 2`,
-    [organizationId, branchId, deviceId],
+    [organizationId, branchId, getPairedDeviceId()],
   );
   if (context.length !== 1)
     throw new Error(
@@ -426,7 +426,7 @@ async function loadPosDataLocal(grant: OfflineGrant) {
   );
   const pending = await database.select<{ count: number }[]>(
     "SELECT COUNT(*) count FROM sync_outbox WHERE organization_id=? AND device_id=? AND sync_status IN ('pending','in_flight','retryable_error')",
-    [organizationId, deviceId],
+    [organizationId, getPairedDeviceId()],
   );
   return {
     dataSource: 'offline' as 'cloud' | 'offline',
@@ -528,7 +528,7 @@ export async function createCustomer(
         operation: 'create',
         customerId: customer.id,
         organizationId: grant.organizationId,
-        deviceId,
+        deviceId: getPairedDeviceId(),
         userId: grant.userId,
         code: `POS-${customer.id.slice(0, 8)}`,
         name: customer.name,
@@ -588,7 +588,7 @@ export async function updateCustomer(
         operation: 'update',
         customerId: input.id,
         organizationId: grant.organizationId,
-        deviceId,
+        deviceId: getPairedDeviceId(),
         userId: grant.userId,
         name,
         phone,
@@ -692,7 +692,7 @@ export async function saveDraftOrder(
      JOIN devices d ON d.organization_id=b.organization_id AND d.branch_id=b.id
      JOIN stock_locations l ON l.organization_id=b.organization_id AND l.branch_id=b.id AND l.location_type='branch' AND l.status='active'
      WHERE b.organization_id=? AND b.id=? AND d.id=? AND d.status='active' AND b.status='active' LIMIT 2`,
-    [grant.organizationId, grant.branchId, deviceId],
+    [grant.organizationId, grant.branchId, getPairedDeviceId()],
   );
   if (context.length !== 1) throw new Error('This branch and device are not provisioned locally.');
   const totals = calculatePosTotals(input.lines, input.discountMinor, effectiveDeliveryFeeMinor);
@@ -710,7 +710,7 @@ export async function saveDraftOrder(
     orderId,
     organizationId: grant.organizationId,
     branchId: grant.branchId,
-    deviceId,
+    deviceId: getPairedDeviceId(),
     userId: grant.userId,
     operation: input.orderId ? 'updated' : 'created',
     orderNumber,
@@ -1403,7 +1403,7 @@ export async function completeOrder(grant: OfflineGrant, orderId: string) {
   const result = await database.execute(
     `UPDATE orders SET status='completed',last_actor_user_id=?,updated_at=?
      WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? AND status='finalized'`,
-    [grant.userId, now(), grant.organizationId, grant.branchId, deviceId, orderId],
+    [grant.userId, now(), grant.organizationId, grant.branchId, getPairedDeviceId(), orderId],
   );
   if (result.rowsAffected !== 1)
     throw new Error('Only a finalized order on this POS can be completed.');
@@ -1432,13 +1432,13 @@ export async function completePaidOrder(
     `UPDATE orders SET status='completed',last_actor_user_id=?,updated_at=?
      WHERE organization_id=? AND branch_id=? AND device_id=? AND id=?
        AND status='finalized' AND payment_status='paid'`,
-    [grant.userId, now(), grant.organizationId, grant.branchId, deviceId, orderId],
+    [grant.userId, now(), grant.organizationId, grant.branchId, getPairedDeviceId(), orderId],
   );
   if (result.rowsAffected !== 1) {
     const completed = await database.select<{ id: string }[]>(
       `SELECT id FROM orders WHERE organization_id=? AND branch_id=? AND device_id=?
        AND id=? AND status='completed' AND payment_status='paid'`,
-      [grant.organizationId, grant.branchId, deviceId, orderId],
+      [grant.organizationId, grant.branchId, getPairedDeviceId(), orderId],
     );
     if (!completed.length) throw new Error('Only a paid order on this POS can be completed.');
   }
@@ -1451,7 +1451,7 @@ export async function voidOrder(grant: OfflineGrant, orderId: string, reason = '
   const database = await initializeLocalDatabase();
   const orders = await database.select<{ id: string }[]>(
     `SELECT id FROM orders WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? AND status IN ('finalized','completed') AND payment_status='paid'`,
-    [grant.organizationId, grant.branchId, deviceId, orderId],
+    [grant.organizationId, grant.branchId, getPairedDeviceId(), orderId],
   );
   if (!orders.length)
     throw new Error('Only a paid, finalized or completed order on this POS can be voided.');

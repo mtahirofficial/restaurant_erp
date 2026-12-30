@@ -1420,6 +1420,33 @@ svg {
   height: 43px;
   margin-top: 4px;
 }
+.login-device-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #eef1ee;
+  color: #6f7972;
+  font-size: 11px;
+}
+.login-link-button {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 600;
+}
+.login-link-button:hover {
+  text-decoration: underline;
+}
+.login-link-button:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
 .login-footnote {
   display: flex;
   align-items: center;

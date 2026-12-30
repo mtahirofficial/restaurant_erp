@@ -10,7 +10,7 @@ import {
 import { migrateSqlite } from '../db/migrate.js';
 import { hasPermission, isBranchAuthorized, isSessionAuthorized } from './middleware.js';
 import { createOfflineGrant } from './offline-grant.js';
-import { loginThrottleDetails } from './routes.js';
+import { loginThrottleDetails, resolveLoginLookupMode } from './routes.js';
 import {
   hashPassword,
   refreshDisposition,
@@ -273,4 +273,26 @@ test('login throttle helper reports remaining wait accurately without locking ex
     retryAfterSeconds: 396,
     message: 'Too many failed sign-in attempts. Please wait 7 minutes and try again.',
   });
+});
+
+test('login lookup mode resolves org from email for web and paired desktop sign-in', () => {
+  assert.equal(resolveLoginLookupMode({}), 'email');
+  assert.equal(
+    resolveLoginLookupMode({ deviceId: '89bca3cd-aa2f-46b1-b059-083323ccef1e' }),
+    'email',
+  );
+  assert.equal(
+    resolveLoginLookupMode({
+      deviceId: '89bca3cd-aa2f-46b1-b059-083323ccef1e',
+      organizationCode: '   ',
+    }),
+    'email',
+  );
+  assert.equal(
+    resolveLoginLookupMode({
+      deviceId: '89bca3cd-aa2f-46b1-b059-083323ccef1e',
+      organizationCode: 'ALPHA',
+    }),
+    'legacy_desktop',
+  );
 });

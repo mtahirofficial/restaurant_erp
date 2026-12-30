@@ -1,4 +1,5 @@
 import { initializeLocalDatabase } from '../database';
+import { getPairedDeviceId } from '../device-config';
 import { createRecordId } from './runtime-id';
 import {
   formatScaledDecimal,
@@ -9,7 +10,6 @@ import {
 import type { OfflineGrant } from '../auth';
 
 const id = createRecordId;
-const deviceId = import.meta.env.VITE_POS_DEVICE_ID ?? '';
 const now = () => new Date().toISOString();
 // The UI accepts rupees. Inventory costs are stored as decimal paisa per base unit.
 function rupeesToPaisa(text: string): string {
@@ -218,7 +218,7 @@ export async function saveIngredient(
         Number(reorder),
         at,
         grant.userId,
-        deviceId,
+        getPairedDeviceId(),
         grant.organizationId,
         ingredientId,
       ],
@@ -239,7 +239,7 @@ export async function saveIngredient(
         Number(reorder),
         input.purchaseUnitId || input.unitId,
         grant.userId,
-        deviceId,
+        getPairedDeviceId(),
         'created',
       ],
     );
@@ -311,7 +311,7 @@ export async function saveUnitConversion(
         reverseId: id(),
         outboxId: requestId,
         organizationId: grant.organizationId,
-        deviceId,
+        deviceId: getPairedDeviceId(),
         actorUserId: grant.userId,
         fromUnitId,
         toUnitId,
@@ -338,7 +338,7 @@ export async function setIngredientActive(
       active ? 1 : 0,
       now(),
       grant.userId,
-      deviceId,
+      getPairedDeviceId(),
       active ? 'activated' : 'deactivated',
       grant.organizationId,
       ingredientId,

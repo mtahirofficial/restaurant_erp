@@ -1,9 +1,9 @@
 import { initializeLocalDatabase } from './database';
+import { getPairedDeviceId } from './device-config';
 import { invoke } from '@tauri-apps/api/core';
 import { validateSyncPayloadContract } from '@restaurant/validation';
 
 const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:4000';
-const deviceId = import.meta.env.VITE_POS_DEVICE_ID ?? '';
 const batchSize = 20;
 const pullBatchLimit = 50;
 const maxPullBatchesPerTick = 5;
@@ -106,6 +106,8 @@ export function syncDomainForEvent(eventType: string): string {
   return 'general';
 }
 export async function loadLocalSyncErrors(): Promise<LocalSyncError[]> {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return [];
   const db = await initializeLocalDatabase();
   return db.select<LocalSyncError[]>(
     `SELECT event_id,error_code,message,retry_count,created_at FROM sync_errors
@@ -119,6 +121,8 @@ async function recordLocalSyncError(
   errorCode: string,
   message: string,
 ) {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return;
   const db = await initializeLocalDatabase();
   const safeMsg = message
     .replace(/(password|token|secret|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
@@ -142,6 +146,8 @@ async function recordLocalSyncError(
   );
 }
 async function resolveLocalSyncError(eventId: string) {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return;
   const db = await initializeLocalDatabase();
   const at = now();
   await db.execute(
@@ -167,6 +173,7 @@ interface LocalEvent {
   idempotency_key: string;
 }
 export async function syncSummary(): Promise<LocalSyncSummary> {
+  const deviceId = getPairedDeviceId();
   const db = await initializeLocalDatabase();
   const rows = await db.select<
     { pending: number; materialization: number; failed: number; last_success: string | null }[]
@@ -230,13 +237,14 @@ type SyncInput = {
 async function uploadOutbox(
   input: SyncInput,
 ): Promise<{ uploaded: number; message: string; error: string | null }> {
+  const deviceId = getPairedDeviceId();
   if (!navigator.onLine)
     return { uploaded: 0, message: 'Offline; local events remain queued.', error: null };
   if (!deviceId)
     return {
       uploaded: 0,
       message: 'Device sync ID is not configured.',
-      error: 'VITE_POS_DEVICE_ID is required for synchronization.',
+      error: 'Pair this POS device before synchronizing.',
     };
   const db = await initializeLocalDatabase();
   const events = await db.select<LocalEvent[]>(
@@ -347,6 +355,8 @@ async function uploadOutbox(
 }
 
 async function processUploaded(input: SyncInput) {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return;
   const db = await initializeLocalDatabase();
   const rows = await db.select<{ id: string }[]>(
     `SELECT id FROM sync_outbox WHERE organization_id=? AND device_id=? AND synced_at IS NOT NULL
@@ -409,6 +419,8 @@ async function pullApplied(input: SyncInput): Promise<{
   domains: string[];
   completedOrders: CompletedOrderNotice[];
 }> {
+  const deviceId = getPairedDeviceId();
+  if (!deviceId) return { appliedCount: 0, pendingDownload: 0, domains: [], completedOrders: [] };
   const db = await initializeLocalDatabase();
   const rows = await db.select<{ cursor: string }[]>(
     `SELECT CAST(d.cloud_cursor AS TEXT) cursor FROM sync_download_state d
@@ -528,7 +540,7 @@ export function synchronizeOutbox(input: SyncInput): Promise<LocalSyncSummary> {
     let appliedInboundCount = 0;
     let pendingDownload = 0;
     let completedOrders: CompletedOrderNotice[] = [];
-    if (navigator.onLine && deviceId) {
+    if (navigator.onLine && getPairedDeviceId()) {
       try {
         await processUploaded(input);
       } catch (cause) {

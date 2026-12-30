@@ -7,6 +7,7 @@ import {
 } from '@restaurant/business-logic';
 import type { OfflineGrant } from '../auth';
 import { initializeLocalDatabase } from '../database';
+import { getPairedDeviceId } from '../device-config';
 import { createRecordId } from './runtime-id';
 import { PurchasingPanel } from './PurchasingPanel';
 import { StockTransfersPanel } from './StockTransfersPanel';
@@ -1500,7 +1501,7 @@ function RecipePanel({ grant, locationId }: { grant: OfflineGrant; locationId: s
           JSON.stringify({
             recipeId: rid,
             organizationId: grant.organizationId,
-            deviceId: import.meta.env.VITE_POS_DEVICE_ID ?? '',
+            deviceId: getPairedDeviceId(),
             actorUserId: grant.userId,
             outboxId: createRecordId(),
             variantId: variant,

@@ -1,4 +1,5 @@
 import { initializeLocalDatabase } from '../database';
+import { getPairedDeviceId } from '../device-config';
 import {
   buildCustomerInvoiceHtml,
   buildKitchenTicketHtml,
@@ -10,7 +11,6 @@ import type { DraftInput } from './repository';
 import { createRecordId } from './runtime-id';
 
 const id = createRecordId;
-const deviceId = import.meta.env.VITE_POS_DEVICE_ID ?? '';
 const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:4000';
 const now = () => new Date().toISOString();
 export type PrintFailureCode = 'printer_unavailable' | 'os_submission_failed' | 'unknown';
@@ -28,7 +28,7 @@ function authorize(grant: OfflineGrant, permission: string) {
   if (
     !grant.branchId ||
     !grant.branches.some((branch) => branch.id === grant.branchId) ||
-    !deviceId
+    !getPairedDeviceId()
   )
     throw new Error('The current branch or POS device is not authorized.');
 }
@@ -58,6 +58,7 @@ export async function loadPrinting(grant: OfflineGrant) {
   )
     throw new Error('Missing printing.history.view permission.');
   const db = await initializeLocalDatabase();
+  const deviceId = getPairedDeviceId();
   const canViewHistory = grant.permissions.includes('printing.history.view');
   const printers = await db.select<Printer[]>(
     `SELECT id,name,address os_printer_name,printer_role,paper_width_mm,is_default,status FROM printer_devices
@@ -139,7 +140,7 @@ export async function savePrinter(
       id(),
       grant.organizationId,
       grant.userId,
-      deviceId,
+      getPairedDeviceId(),
       JSON.stringify({
         printerId,
         branchId: grant.branchId,
@@ -157,6 +158,7 @@ export async function savePrinter(
 
 async function printerFor(grant: OfflineGrant, role: 'kitchen' | 'invoice') {
   const db = await initializeLocalDatabase();
+  const deviceId = getPairedDeviceId();
   const printers = await db.select<Printer[]>(
     `SELECT id,name,address os_printer_name,printer_role,paper_width_mm,is_default,status FROM printer_devices
      WHERE organization_id=? AND branch_id=? AND device_id=? AND status='active'`,
@@ -197,6 +199,7 @@ export async function createKitchenPrintJob(
   reprintReason = '',
 ) {
   authorize(grant, 'printing.kitchen');
+  const deviceId = getPairedDeviceId();
   const db = await initializeLocalDatabase(),
     printer = await printerFor(grant, 'kitchen');
   const rows = await db.select<
@@ -402,6 +405,7 @@ export async function recordKitchenPrintAttempt(
   authorize(grant, 'printing.kitchen');
   if (result.status === 'failed' && !result.error?.trim())
     throw new Error('Record the printer error before retrying.');
+  const deviceId = getPairedDeviceId();
   const db = await initializeLocalDatabase(),
     at = now(),
     attemptId = id();
@@ -435,6 +439,7 @@ export async function createInvoicePrintJob(
   reprintReason = '',
 ) {
   authorize(grant, 'printing.invoice');
+  const deviceId = getPairedDeviceId();
   const db = await initializeLocalDatabase();
   let printer: Printer | undefined;
   let printerError: Error | undefined;
@@ -633,6 +638,7 @@ export async function recordInvoicePrintAttempt(
   authorize(grant, 'printing.invoice');
   if (result.status === 'failed' && !result.error?.trim())
     throw new Error('Record the printer error before retrying.');
+  const deviceId = getPairedDeviceId();
   const db = await initializeLocalDatabase(),
     at = now();
   const inserted = await db.execute(

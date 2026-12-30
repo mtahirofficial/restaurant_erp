@@ -42,6 +42,19 @@ export function cloudInvoicePrintSnapshot(value: unknown): CustomerInvoiceSnapsh
         discountMinor: minor(line.discountMinor),
         taxMinor: minor(line.taxMinor),
         taxName: line.taxRateName ? String(line.taxRateName) : null,
+        ...(Array.isArray(line.modifiers) && line.modifiers.length
+          ? {
+              modifiers: line.modifiers.map((mod) => {
+                const entry = mod as Record<string, unknown>;
+                return {
+                  name: String(entry.name ?? entry.nameSnapshot ?? ''),
+                  ...(entry.priceDeltaMinor != null
+                    ? { priceDeltaMinor: minor(entry.priceDeltaMinor) }
+                    : {}),
+                };
+              }),
+            }
+          : {}),
       };
     }),
     subtotalMinor: minor(raw.subtotalMinor),

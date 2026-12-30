@@ -138,3 +138,164 @@ expensesRouter.post(
     }
   },
 );
+
+expensesRouter.patch(
+  '/:id',
+  requirePermission('expenses.view'),
+  requirePermission('expenses.create'),
+  async (req, res, next) => {
+    const expenseId = String(req.params.id ?? '');
+    if (!/^[0-9a-f-]{36}$/i.test(expenseId)) {
+      return sendError(res, 400, 'INVALID_EXPENSE', 'Invalid expense ID.');
+    }
+    const { category, description, amountMinor, incurredAt } = req.body ?? {};
+    const date = incurredAt === undefined ? undefined : new Date(incurredAt);
+    if (
+      (category !== undefined && !categories.includes(category)) ||
+      (description !== undefined &&
+        (typeof description !== 'string' || !description.trim() || description.length > 500)) ||
+      (amountMinor !== undefined &&
+        (typeof amountMinor !== 'string' ||
+          !/^\d{1,14}$/.test(amountMinor) ||
+          BigInt(amountMinor) <= 0n)) ||
+      (date !== undefined && !Number.isFinite(date.getTime()))
+    ) {
+      return sendError(
+        res,
+        400,
+        'INVALID_EXPENSE',
+        'Enter a valid operating category, description, amount, and date.',
+      );
+    }
+    const connection = await getMysqlPool().getConnection();
+    try {
+      await connection.beginTransaction();
+      const [rows] = await connection.query<RowDataPacket[]>(
+        `SELECT e.id,e.branch_id,e.expense_category_id,e.description,CAST(e.amount_minor AS CHAR) amount_minor,e.incurred_at
+         FROM expenses e WHERE e.organization_id=? AND e.id=? FOR UPDATE`,
+        [req.auth!.org, expenseId],
+      );
+      if (!rows[0]) {
+        await connection.rollback();
+        return sendError(res, 404, 'NOT_FOUND', 'Expense not found.');
+      }
+      const branchId = String(rows[0].branch_id);
+      if (!(await assertBranchAccess(req.auth!, branchId))) {
+        await connection.rollback();
+        return sendError(res, 403, 'BRANCH_DENIED', 'Branch is unavailable.');
+      }
+      const at = new Date();
+      let categoryId = String(rows[0].expense_category_id);
+      if (category !== undefined) {
+        const categoryName = `Operating - ${category.replace(/_/g, ' ')}`;
+        await connection.query(
+          "INSERT IGNORE INTO expense_categories(id,organization_id,name,category_type,created_at,updated_at) VALUES(?,?,?,'operating',?,?)",
+          [uuid(), req.auth!.org, categoryName, at, at],
+        );
+        const [catRows] = await connection.query<RowDataPacket[]>(
+          "SELECT id FROM expense_categories WHERE organization_id=? AND name=? AND category_type='operating'",
+          [req.auth!.org, categoryName],
+        );
+        if (!catRows[0]) {
+          await connection.rollback();
+          return sendError(
+            res,
+            409,
+            'CATEGORY_CONFLICT',
+            'Operating expense category requires review.',
+          );
+        }
+        categoryId = String(catRows[0].id);
+      }
+      const nextDesc = description === undefined ? String(rows[0].description) : description.trim();
+      const nextAmount = amountMinor === undefined ? String(rows[0].amount_minor) : amountMinor;
+      const nextDate = date === undefined ? new Date(rows[0].incurred_at as string | Date) : date;
+      await connection.query(
+        'UPDATE expenses SET expense_category_id=?,description=?,amount_minor=?,incurred_at=?,updated_at=? WHERE organization_id=? AND id=?',
+        [categoryId, nextDesc, nextAmount, nextDate, at, req.auth!.org, expenseId],
+      );
+      await connection.query(
+        'INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+        [
+          uuid(),
+          req.auth!.org,
+          req.auth!.sub,
+          'expenses.updated',
+          'expense',
+          expenseId,
+          JSON.stringify({ branchId, category, amountMinor: nextAmount }),
+          at,
+          at,
+          at,
+        ],
+      );
+      await connection.commit();
+      return res.json({ id: expenseId, amountMinor: nextAmount });
+    } catch (error) {
+      await connection.rollback().catch(() => undefined);
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
+expensesRouter.delete(
+  '/:id',
+  requirePermission('expenses.view'),
+  requirePermission('expenses.create'),
+  async (req, res, next) => {
+    const expenseId = String(req.params.id ?? '');
+    if (!/^[0-9a-f-]{36}$/i.test(expenseId)) {
+      return sendError(res, 400, 'INVALID_EXPENSE', 'Invalid expense ID.');
+    }
+    const connection = await getMysqlPool().getConnection();
+    try {
+      await connection.beginTransaction();
+      const [rows] = await connection.query<RowDataPacket[]>(
+        'SELECT id,branch_id,CAST(amount_minor AS CHAR) amount_minor,description FROM expenses WHERE organization_id=? AND id=? FOR UPDATE',
+        [req.auth!.org, expenseId],
+      );
+      if (!rows[0]) {
+        await connection.rollback();
+        return sendError(res, 404, 'NOT_FOUND', 'Expense not found.');
+      }
+      const branchId = String(rows[0].branch_id);
+      if (!(await assertBranchAccess(req.auth!, branchId))) {
+        await connection.rollback();
+        return sendError(res, 403, 'BRANCH_DENIED', 'Branch is unavailable.');
+      }
+      const at = new Date();
+      await connection.query('DELETE FROM expenses WHERE organization_id=? AND id=?', [
+        req.auth!.org,
+        expenseId,
+      ]);
+      await connection.query(
+        'INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+        [
+          uuid(),
+          req.auth!.org,
+          req.auth!.sub,
+          'expenses.deleted',
+          'expense',
+          expenseId,
+          JSON.stringify({
+            branchId,
+            amountMinor: String(rows[0].amount_minor),
+            description: String(rows[0].description),
+          }),
+          at,
+          at,
+          at,
+        ],
+      );
+      await connection.commit();
+      return res.json({ ok: true });
+    } catch (error) {
+      await connection.rollback().catch(() => undefined);
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);

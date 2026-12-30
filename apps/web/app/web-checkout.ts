@@ -8,6 +8,24 @@ export function isKitchenPrintOrderReady(
   return orderType === 'dine_in' ? Boolean(tableId) : true;
 }
 
+export type ModifierOptionCatalog = {
+  id: string;
+  modifierGroupId: string;
+  name: string;
+  priceDeltaMinor: number;
+  sortOrder: number;
+};
+
+export type ModifierGroupCatalog = {
+  id: string;
+  name: string;
+  minSelect: number;
+  maxSelect: number | null;
+  isRequired: boolean;
+  sortOrder: number;
+  modifiers: ModifierOptionCatalog[];
+};
+
 export function getWebCheckoutGuidance(input: {
   branchId: string;
   locationCount: number | null;
@@ -21,6 +39,7 @@ export function getWebCheckoutGuidance(input: {
   supportedTax: boolean;
   validTotal: boolean;
   hasModifiers?: boolean;
+  hasLegacyModifiers?: boolean;
 }): { kind: 'configuration' | 'cart' | 'details' | 'tax' | 'total'; message: string } | null {
   if (!input.branchId)
     return { kind: 'configuration', message: 'Select an available branch to take payment.' };
@@ -35,7 +54,7 @@ export function getWebCheckoutGuidance(input: {
       message: 'This branch needs exactly one active stock location before checkout.',
     };
   if (!input.itemCount) return { kind: 'cart', message: 'Add an item to take payment.' };
-  if (input.hasModifiers)
+  if (input.hasLegacyModifiers || input.hasModifiers)
     return {
       kind: 'configuration',
       message: 'This draft includes item modifiers that must be checked out on its original POS.',
@@ -71,7 +90,13 @@ type Cart = {
   deliveryAddress: string;
   deliveryFeeMinor: number;
   discountMinor: number;
-  items: Array<{ variantId: string; quantity: number; notes: string }>;
+  items: Array<{
+    variantId: string;
+    quantity: number;
+    notes: string;
+    modifierIds?: string[];
+    modifiers?: Array<{ id?: string; modifierId?: string | null }>;
+  }>;
 };
 
 function minor(value: bigint): number {
@@ -104,7 +129,17 @@ export function buildWebCheckoutRequest(input: {
     deliveryAddress: cart.deliveryAddress,
     deliveryFeeMinor: cart.deliveryFeeMinor,
     discountMinor: cart.discountMinor,
-    items: cart.items.map(({ variantId, quantity, notes }) => ({ variantId, quantity, notes })),
+    items: cart.items.map(({ variantId, quantity, notes, modifierIds, modifiers }) => {
+      const ids =
+        modifierIds ??
+        (modifiers ?? []).map((mod) => mod.modifierId).filter((id): id is string => Boolean(id));
+      return {
+        variantId,
+        quantity,
+        notes,
+        ...(ids.length ? { modifierIds: ids } : {}),
+      };
+    }),
     expectedTotalMinor: minor(input.totalMinor),
     payments: input.payments.map((payment) => ({
       method: payment.method,

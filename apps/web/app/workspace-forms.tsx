@@ -81,7 +81,7 @@ export function IngredientForm({ units, ...props }: FormProps & { units: Workspa
       </label>
       <label>
         Code
-        <input name="code" required pattern="[A-Za-z0-9_-]{1,40}" />
+        <input name="code" required pattern="[A-Za-z0-9_\-]{1,40}" />
       </label>
       <label>
         Base unit
@@ -126,7 +126,7 @@ export function BranchForm({
       {!branch && (
         <label>
           Code
-          <input name="code" required pattern="[A-Za-z0-9_-]{1,40}" />
+          <input name="code" required pattern="[A-Za-z0-9_\-]{1,40}" />
         </label>
       )}
       <label>
@@ -149,47 +149,74 @@ export function BranchForm({
 export function ExpenseForm({
   branches,
   categories,
+  expense,
   ...props
-}: FormProps & { branches: WorkspaceRow[]; categories: string[] }) {
+}: FormProps & {
+  branches: WorkspaceRow[];
+  categories: string[];
+  expense?: WorkspaceRow | undefined;
+}) {
   const form = useSubmit(props.onSaved);
   const now = new Date();
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const initialDate = expense?.incurred_at
+    ? String(expense.incurred_at).slice(0, 10)
+    : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const initialCategory = expense?.category
+    ? String(expense.category)
+        .replace(/^Operating - /i, '')
+        .trim()
+        .replace(/ /g, '_')
+        .toLowerCase()
+    : '';
+  const initialAmount =
+    expense?.amount_minor !== undefined
+      ? (() => {
+          const n = BigInt(String(expense.amount_minor));
+          return `${(n / 100n).toString()}.${(n % 100n).toString().padStart(2, '0')}`;
+        })()
+      : '';
   return (
     <FormFrame
       {...form}
       onCancel={props.onCancel}
       onSubmit={(event) =>
         void form.submit(event, (data) =>
-          workspaceRequest('expenses', 'POST', {
-            branchId: data.get('branchId'),
-            category: data.get('category'),
-            description: data.get('description'),
-            amountMinor: parseMinorUnits(String(data.get('amount'))),
-            incurredAt: new Date(`${String(data.get('date'))}T12:00:00`).toISOString(),
-          }),
+          workspaceRequest(
+            expense ? `expenses/${encodeURIComponent(String(expense.id))}` : 'expenses',
+            expense ? 'PATCH' : 'POST',
+            {
+              ...(expense ? {} : { branchId: data.get('branchId') }),
+              category: data.get('category'),
+              description: data.get('description'),
+              amountMinor: parseMinorUnits(String(data.get('amount'))),
+              incurredAt: new Date(`${String(data.get('date'))}T12:00:00`).toISOString(),
+            },
+          ),
         )
       }
     >
-      <label>
-        Branch
-        <select
-          name="branchId"
-          required
-          defaultValue={branches.length === 1 ? String(branches[0]?.id) : ''}
-        >
-          <option value="" disabled>
-            Select branch
-          </option>
-          {branches.map((branch) => (
-            <option key={String(branch.id)} value={String(branch.id)}>
-              {String(branch.name)}
+      {!expense && (
+        <label>
+          Branch
+          <select
+            name="branchId"
+            required
+            defaultValue={branches.length === 1 ? String(branches[0]?.id) : ''}
+          >
+            <option value="" disabled>
+              Select branch
             </option>
-          ))}
-        </select>
-      </label>
+            {branches.map((branch) => (
+              <option key={String(branch.id)} value={String(branch.id)}>
+                {String(branch.name)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <label>
         Category
-        <select name="category" required defaultValue="">
+        <select name="category" required defaultValue={initialCategory}>
           <option value="" disabled>
             Select category
           </option>
@@ -202,15 +229,26 @@ export function ExpenseForm({
       </label>
       <label>
         Amount
-        <input name="amount" inputMode="decimal" placeholder="0.00" required />
+        <input
+          name="amount"
+          inputMode="decimal"
+          placeholder="0.00"
+          defaultValue={initialAmount}
+          required
+        />
       </label>
       <label>
         Date
-        <input name="date" type="date" defaultValue={today} required />
+        <input name="date" type="date" defaultValue={initialDate} required />
       </label>
       <label className="form-wide">
         Description
-        <input name="description" required maxLength={500} />
+        <input
+          name="description"
+          required
+          maxLength={500}
+          defaultValue={String(expense?.description ?? '')}
+        />
       </label>
     </FormFrame>
   );
@@ -324,7 +362,7 @@ export function ProductForm(props: FormProps) {
       </label>
       <label>
         Code
-        <input name="code" required pattern="[A-Za-z0-9_-]{1,40}" />
+        <input name="code" required pattern="[A-Za-z0-9_\-]{1,40}" />
       </label>
       <label>
         Variant

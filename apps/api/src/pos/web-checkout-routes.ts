@@ -19,6 +19,13 @@ import {
   WebKitchenPrintError,
 } from './web-kitchen-print.js';
 import {
+  listWebInvoicePrintHistory,
+  mapWebInvoicePrintError,
+  recordWebInvoicePrintAttempt,
+  requestWebInvoicePrint,
+  WebInvoicePrintError,
+} from './web-invoice-print.js';
+import {
   publishWebSyncEvent,
   resolveWebEventBranchId,
   webOriginDeviceId,
@@ -240,6 +247,118 @@ webCheckoutRouter.post(
     }
   },
 );
+
+function respondWebInvoicePrintError(
+  response: Response,
+  error: unknown,
+  action: 'request' | 'attempt' | 'history',
+) {
+  if (error instanceof WebInvoicePrintError) {
+    return sendError(response, error.status, error.code, error.message);
+  }
+  const mapped = mapWebInvoicePrintError(error);
+  console.error('Web invoice print failed', {
+    action,
+    code: mapped.code,
+    driverCode: mapped.driverCode,
+    errorName: error instanceof Error ? error.name : 'UnknownError',
+  });
+  return sendError(response, mapped.status, mapped.code, mapped.message);
+}
+
+webCheckoutRouter.post('/invoices/:invoiceId/print', async (request, response) => {
+  try {
+    const auth = request.auth!;
+    if (
+      !auth.permissions.includes('printing.invoice') &&
+      !auth.permissions.includes('printing.invoice.reprint')
+    )
+      return sendError(response, 403, 'FORBIDDEN', 'Invoice printing permission is required.');
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const branchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+    if (!branchId || !(await assertBranchAccess(auth, branchId)))
+      return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+    const result = await requestWebInvoicePrint(
+      getMysqlPool(),
+      {
+        organizationId: auth.org,
+        branchId,
+        userId: auth.sub,
+        permissions: auth.permissions,
+      },
+      {
+        invoiceId: request.params.invoiceId,
+        idempotencyKey: body.idempotencyKey,
+        paperWidthMm: body.paperWidthMm,
+        reprintReason: body.reprintReason,
+      },
+    );
+    return response.status(result.historyRecorded && !result.duplicate ? 201 : 200).json(result);
+  } catch (error) {
+    return respondWebInvoicePrintError(response, error, 'request');
+  }
+});
+
+webCheckoutRouter.post('/invoice-print/:jobId/attempts', async (request, response) => {
+  try {
+    const auth = request.auth!;
+    if (
+      !auth.permissions.includes('printing.invoice') &&
+      !auth.permissions.includes('printing.invoice.reprint')
+    )
+      return sendError(response, 403, 'FORBIDDEN', 'Invoice printing permission is required.');
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const branchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+    if (!branchId || !(await assertBranchAccess(auth, branchId)))
+      return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+    const result = await recordWebInvoicePrintAttempt(
+      getMysqlPool(),
+      {
+        organizationId: auth.org,
+        branchId,
+        userId: auth.sub,
+        permissions: auth.permissions,
+      },
+      {
+        jobId: request.params.jobId,
+        status: body.status,
+        error: body.error,
+      },
+    );
+    return response.status(201).json(result);
+  } catch (error) {
+    return respondWebInvoicePrintError(response, error, 'attempt');
+  }
+});
+
+webCheckoutRouter.get('/invoices/:invoiceId/print-history', async (request, response) => {
+  try {
+    const auth = request.auth!;
+    if (
+      !auth.permissions.includes('printing.invoice') &&
+      !auth.permissions.includes('printing.invoice.reprint') &&
+      !auth.permissions.includes('printing.history.view')
+    )
+      return sendError(response, 403, 'FORBIDDEN', 'Invoice printing permission is required.');
+    const branchId =
+      typeof request.query.branchId === 'string' ? request.query.branchId.trim() : '';
+    if (!branchId || !(await assertBranchAccess(auth, branchId)))
+      return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+    const result = await listWebInvoicePrintHistory(
+      getMysqlPool(),
+      {
+        organizationId: auth.org,
+        branchId,
+        userId: auth.sub,
+        permissions: auth.permissions,
+      },
+      request.params.invoiceId,
+    );
+    return response.json(result);
+  } catch (error) {
+    return respondWebInvoicePrintError(response, error, 'history');
+  }
+});
 
 webCheckoutRouter.get('/orders/:orderId/kitchen-print-history', async (request, response) => {
   try {

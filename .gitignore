@@ -31,6 +31,8 @@ apps/api/secrets/
 *.pfx
 
 # Local databases, runtime data & backups
+/backups/
+/*.sql
 apps/api/data/
 *.sqlite
 *.sqlite-wal

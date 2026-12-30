@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test": "node --experimental-strip-types --test app/web-checkout.test.mjs",
+    "test": "node --experimental-strip-types --test app/web-checkout.test.mjs && node --import ../api/node_modules/tsx/dist/loader.mjs --test tests/pos-menu.test.mjs tests/cloud-sync.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

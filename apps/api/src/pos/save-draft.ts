@@ -3,6 +3,12 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { calculatePosTotals, type PosModifier } from '@restaurant/business-logic';
 import { uuid } from '../auth/security.js';
 import { publishWebSyncEvent, webOriginDeviceId } from '../sync/web-publish.js';
+import {
+  hasOrderItemModifierIdColumn,
+  loadModifierGroupsForProducts,
+  ModifierValidationError,
+  validateSelectedModifiers,
+} from './modifiers.js';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -143,12 +149,22 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
         throw new PosDraftError(400, 'ORDER_VALIDATION', 'Invalid item modifier.');
       const mod = rawMod as Record<string, unknown>;
       const modName = typeof mod.name === 'string' ? mod.name.trim() : '';
-      if (!modName || modName.length > 191)
+      const rawModifierId =
+        mod.modifierId == null || mod.modifierId === ''
+          ? null
+          : requestId(mod.modifierId, 'Modifier catalog ID');
+      if (!modName && !rawModifierId)
+        throw new PosDraftError(400, 'ORDER_VALIDATION', 'Modifier name is required.');
+      if (modName.length > 191)
         throw new PosDraftError(400, 'ORDER_VALIDATION', 'Modifier name is required.');
       return {
         id: requestId(mod.id, 'Modifier ID'),
+        modifierId: rawModifierId,
         name: modName,
-        priceDeltaMinor: signedMinor(mod.priceDeltaMinor, 'Modifier price delta'),
+        priceDeltaMinor:
+          mod.priceDeltaMinor == null
+            ? null
+            : signedMinor(mod.priceDeltaMinor, 'Modifier price delta'),
       };
     });
     const taxRateBasisPoints = row.taxRateBasisPoints == null ? 0 : Number(row.taxRateBasisPoints);
@@ -208,7 +224,11 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
     if (existing) {
       if (String(existing.branch_id) !== scope.branchId)
         throw new PosDraftError(403, 'BRANCH_DENIED', 'This order belongs to a different branch.');
-      if (scope.strictDevice && String(existing.device_id ?? '') !== String(scope.deviceId ?? ''))
+      if (
+        scope.strictDevice &&
+        existing.device_id !== null &&
+        String(existing.device_id) !== String(scope.deviceId ?? '')
+      )
         throw new PosDraftError(
           403,
           'DEVICE_SCOPE_DENIED',
@@ -360,7 +380,7 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
     const variantSlots = items.map(() => '?').join(',');
     const variantRows = await queryRows(
       connection,
-      `SELECT v.id,v.code,v.name,v.price_minor,p.name product_name,p.product_type
+      `SELECT v.id,v.product_id,v.code,v.name,v.price_minor,p.name product_name,p.product_type
        FROM product_variants v JOIN products p ON p.organization_id=v.organization_id AND p.id=v.product_id
        WHERE v.organization_id=? AND v.is_active=1 AND p.is_active=1 AND v.id IN (${variantSlots}) FOR UPDATE`,
       [scope.organizationId, ...items.map((item) => item.variantId)],
@@ -372,10 +392,23 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
         'PRODUCT_UNAVAILABLE',
         'One or more products are unavailable. Refresh the menu.',
       );
+    const modifierGroupsByProduct = await loadModifierGroupsForProducts(
+      connection,
+      scope.organizationId,
+      variantRows.map((row) => String(row.product_id)),
+    );
+    const hasModifierIdCol = await hasOrderItemModifierIdColumn(connection);
 
     const taxRateCache = new Map<string, number>();
     const pricedItems = [] as Array<
-      (typeof items)[number] & {
+      Omit<(typeof items)[number], 'modifiers'> & {
+        modifiers: Array<{
+          id: string;
+          modifierId: string | null;
+          name: string;
+          priceDeltaMinor: bigint;
+        }>;
+        modifiersChanged: boolean;
         productName: string;
         variantName: string;
         code: string;
@@ -394,13 +427,74 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
             'A printed order item cannot be replaced with a different product.',
           );
       }
-      if (!sameModifiers(priorModifiers, item.modifiers))
-        throw new PosDraftError(
-          400,
-          'MODIFIERS_NOT_CONFIGURED',
-          'Product modifiers are not configured for editing in this POS.',
-        );
       const product = variants.get(item.variantId.toLowerCase())!;
+      const matchesPriorModifiers =
+        priorItem !== undefined &&
+        item.modifiers.every((mod) => mod.priceDeltaMinor !== null) &&
+        sameModifiers(
+          priorModifiers,
+          item.modifiers as Array<{ id: string; name: string; priceDeltaMinor: bigint }>,
+        );
+      let resolvedItemModifiers: Array<{
+        id: string;
+        modifierId: string | null;
+        name: string;
+        priceDeltaMinor: bigint;
+      }>;
+      let modifiersChanged = false;
+      if (matchesPriorModifiers) {
+        resolvedItemModifiers = priorModifiers.map((mod) => ({
+          id: mod.id,
+          modifierId: null,
+          name: mod.name_snapshot,
+          priceDeltaMinor: mod.price_delta_minor,
+        }));
+      } else {
+        if (priorItem && printedItemIds.has(item.id.toLowerCase())) {
+          throw new PosDraftError(
+            409,
+            'PRINTED_DRAFT_ITEM',
+            'Modifiers on an already printed item cannot be changed.',
+          );
+        }
+        const productGroups = modifierGroupsByProduct.get(String(product.product_id).toLowerCase());
+        const selectedCatalogIds = item.modifiers.map((mod) => mod.modifierId ?? mod.id);
+        let validated;
+        try {
+          validated = validateSelectedModifiers(productGroups, selectedCatalogIds);
+        } catch (err) {
+          if (err instanceof ModifierValidationError) {
+            throw new PosDraftError(err.status, err.code, err.message);
+          }
+          throw err;
+        }
+        resolvedItemModifiers = validated.map((resolved) => {
+          const submitted = item.modifiers.find(
+            (mod) => (mod.modifierId ?? mod.id).toLowerCase() === resolved.modifierId.toLowerCase(),
+          );
+          if (
+            submitted &&
+            submitted.priceDeltaMinor !== null &&
+            submitted.priceDeltaMinor !== resolved.priceDeltaMinor
+          ) {
+            throw new PosDraftError(
+              409,
+              'MODIFIER_CHANGED',
+              'A modifier price changed. Refresh the menu and try again.',
+            );
+          }
+          return {
+            id:
+              submitted && submitted.id.toLowerCase() !== resolved.modifierId.toLowerCase()
+                ? submitted.id
+                : uuid(),
+            modifierId: resolved.modifierId,
+            name: resolved.name,
+            priceDeltaMinor: resolved.priceDeltaMinor,
+          };
+        });
+        modifiersChanged = true;
+      }
       const price = BigInt(String(product.price_minor));
       if (price !== item.submittedPrice)
         throw new PosDraftError(
@@ -438,6 +532,8 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
       }
       pricedItems.push({
         ...item,
+        modifiers: resolvedItemModifiers,
+        modifiersChanged,
         productName: priorItem
           ? String(priorItem.product_name_snapshot)
           : String(product.product_name),
@@ -506,7 +602,8 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
             BigInt(String(prior.tax_minor)) === line.taxMinor &&
             Number(prior.tax_rate_basis_points) === item.taxBps &&
             (prior.tax_rate_name_snapshot ?? null) === item.taxRateName &&
-            String(prior.notes ?? '') === item.notes
+            String(prior.notes ?? '') === item.notes &&
+            !item.modifiersChanged
           );
         });
       if (linesUnchanged) {
@@ -666,6 +763,44 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
           ],
         );
       }
+      if (item.modifiersChanged) {
+        await connection.query(
+          'DELETE FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?',
+          [scope.organizationId, line.id],
+        );
+        for (const mod of item.modifiers) {
+          if (hasModifierIdCol && mod.modifierId) {
+            await connection.query(
+              `INSERT INTO order_item_modifiers(id,organization_id,order_item_id,modifier_id,name_snapshot,price_delta_minor,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)`,
+              [
+                mod.id,
+                scope.organizationId,
+                line.id,
+                mod.modifierId,
+                mod.name,
+                mod.priceDeltaMinor.toString(),
+                at,
+                at,
+              ],
+            );
+          } else {
+            await connection.query(
+              `INSERT INTO order_item_modifiers(id,organization_id,order_item_id,name_snapshot,price_delta_minor,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?)`,
+              [
+                mod.id,
+                scope.organizationId,
+                line.id,
+                mod.name,
+                mod.priceDeltaMinor.toString(),
+                at,
+                at,
+              ],
+            );
+          }
+        }
+      }
     }
 
     if (orderType === 'delivery' && hasCompleteDeliveryDetails) {
@@ -716,78 +851,78 @@ export async function savePosDraft(pool: Pool, scope: SavePosDraftScope, rawBody
       ],
     );
 
-    if (scope.source === 'web') {
-      const eventId = uuid();
-      const occurredIso = at.toISOString();
-      await publishWebSyncEvent(connection, {
-        id: eventId,
+    // Publish every committed online draft save (Web or Desktop) so polling clients
+    // automatically receive new/updated active orders without requiring manual refresh.
+    const eventId = uuid();
+    const occurredIso = at.toISOString();
+    await publishWebSyncEvent(connection, {
+      id: eventId,
+      organizationId: scope.organizationId,
+      branchId: scope.branchId,
+      actorUserId: scope.userId,
+      eventType: 'order.draft.saved',
+      aggregateType: 'order',
+      aggregateId: orderId,
+      occurredAt: at,
+      payload: {
+        contractVersion: 2,
         organizationId: scope.organizationId,
         branchId: scope.branchId,
+        deviceId: webOriginDeviceId(scope.organizationId, scope.branchId),
+        sourceTransactionId: orderId,
+        eventId,
+        idempotencyKey: eventId,
+        occurredAt: occurredIso,
+        orderId,
+        orderNumber,
+        operation: existing ? 'updated' : 'created',
+        status: 'draft',
         actorUserId: scope.userId,
-        eventType: 'order.draft.saved',
-        aggregateType: 'order',
-        aggregateId: orderId,
-        occurredAt: at,
-        payload: {
-          contractVersion: 2,
-          organizationId: scope.organizationId,
-          branchId: scope.branchId,
-          deviceId: webOriginDeviceId(scope.organizationId, scope.branchId),
-          sourceTransactionId: orderId,
-          eventId,
-          idempotencyKey: eventId,
-          occurredAt: occurredIso,
-          orderId,
+        auditId,
+        dependsOnEventIds: [],
+        snapshot: {
+          id: orderId,
           orderNumber,
-          operation: existing ? 'updated' : 'created',
+          orderType,
           status: 'draft',
-          actorUserId: scope.userId,
-          auditId,
-          dependsOnEventIds: [],
-          snapshot: {
-            id: orderId,
-            orderNumber,
-            orderType,
-            status: 'draft',
-            customerId,
-            tableId: nextTableId,
-            stockLocationId: null,
-            subtotalMinor: safeMinor(totals.subtotalMinor),
-            discountMinor: safeMinor(totals.discountMinor),
-            taxMinor: safeMinor(totals.taxMinor),
-            deliveryFeeMinor: safeMinor(deliveryFeeMinor),
-            serviceChargeMinor: 0,
-            totalMinor: safeMinor(totals.totalMinor),
-            customerNameSnapshot: nextCustomerName,
-            customerPhoneSnapshot: nextCustomerPhone,
-            deliveryAddressSnapshot: nextDeliveryAddress,
-            items: totals.lines.map((line) => {
-              const item = pricedItems.find((entry) => entry.id === line.id)!;
-              return {
-                id: line.id,
-                productVariantId: item.variantId,
-                skuSnapshot: item.code,
-                productNameSnapshot: item.productName,
-                variantNameSnapshot: item.variantName,
-                quantity: item.quantity,
-                unitPriceMinor: safeMinor(item.price),
-                lineTotalMinor: safeMinor(line.totalMinor),
-                discountMinor: safeMinor(line.discountMinor),
-                taxMinor: safeMinor(line.taxMinor),
-                taxRateBasisPoints: item.taxBps,
-                taxRateNameSnapshot: item.taxRateName,
-                notes: item.notes || null,
-                modifiers: item.modifiers.map((mod) => ({
-                  id: mod.id,
-                  nameSnapshot: mod.name,
-                  priceDeltaMinor: Number(mod.priceDeltaMinor),
-                })),
-              };
-            }),
-          },
+          customerId,
+          tableId: nextTableId,
+          stockLocationId: null,
+          subtotalMinor: safeMinor(totals.subtotalMinor),
+          discountMinor: safeMinor(totals.discountMinor),
+          taxMinor: safeMinor(totals.taxMinor),
+          deliveryFeeMinor: safeMinor(deliveryFeeMinor),
+          serviceChargeMinor: 0,
+          totalMinor: safeMinor(totals.totalMinor),
+          customerNameSnapshot: nextCustomerName,
+          customerPhoneSnapshot: nextCustomerPhone,
+          deliveryAddressSnapshot: nextDeliveryAddress,
+          items: totals.lines.map((line) => {
+            const item = pricedItems.find((entry) => entry.id === line.id)!;
+            return {
+              id: line.id,
+              productVariantId: item.variantId,
+              skuSnapshot: item.code,
+              productNameSnapshot: item.productName,
+              variantNameSnapshot: item.variantName,
+              quantity: item.quantity,
+              unitPriceMinor: safeMinor(item.price),
+              lineTotalMinor: safeMinor(line.totalMinor),
+              discountMinor: safeMinor(line.discountMinor),
+              taxMinor: safeMinor(line.taxMinor),
+              taxRateBasisPoints: item.taxBps,
+              taxRateNameSnapshot: item.taxRateName,
+              notes: item.notes || null,
+              modifiers: item.modifiers.map((mod) => ({
+                id: mod.id,
+                nameSnapshot: mod.name,
+                priceDeltaMinor: Number(mod.priceDeltaMinor),
+              })),
+            };
+          }),
         },
-      });
-    }
+      },
+    });
 
     await connection.commit();
     return {

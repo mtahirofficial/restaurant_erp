@@ -186,6 +186,34 @@ pub fn run() {
             ),
             kind: tauri_plugin_sql::MigrationKind::Up,
         },
+        tauri_plugin_sql::Migration {
+            version: 26,
+            description: "enforce append-only stock movements on update",
+            sql: include_str!(
+                "../../../../database/sqlite/migrations/026_stock_movements_immutable.sql"
+            ),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
+        tauri_plugin_sql::Migration {
+            version: 27,
+            description: "add minimal product modifier catalog",
+            sql: include_str!("../../../../database/sqlite/migrations/027_product_modifiers.sql"),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
+        tauri_plugin_sql::Migration {
+            version: 28,
+            description: "allow voiding completed paid orders and fix void value rounding",
+            sql: include_str!("../../../../database/sqlite/migrations/028_void_completed_orders.sql"),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
+        tauri_plugin_sql::Migration {
+            version: 29,
+            description: "normalize recipe effective_at timestamp comparisons in pos_order_requirements",
+            sql: include_str!(
+                "../../../../database/sqlite/migrations/029_fix_recipe_effective_timestamp.sql"
+            ),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
     ];
     tauri::Builder::default()
         .plugin(

@@ -6,13 +6,17 @@ import {
   createCustomer,
   finalizeOrder,
   loadDraft,
+  loadOrderDetail,
   loadPaidOrderLocal,
   loadPosData,
   OFFLINE_DELIVERY_KITCHEN_UNSAVED,
   searchCustomers,
   saveDraftOrder,
   updateCustomer,
+  voidCloudOrder,
+  voidOrder,
   type DraftInput,
+  type ModifierGroupCatalog,
   type PosCustomer,
   type PosDraftLine,
   type PosOrderSummary,
@@ -51,7 +55,16 @@ import {
   OrdersPage,
   type ManagementPageName,
 } from './ManagementPages';
-import { syncSummary, synchronizeOutbox, type LocalSyncSummary } from '../sync-client';
+import {
+  DESKTOP_SYNC_INTERVAL_MS,
+  extractNewCompletedEvents,
+  formatRemoteCompletionToast,
+  loadLocalSyncErrors,
+  syncSummary,
+  synchronizeOutbox,
+  type LocalSyncError,
+  type LocalSyncSummary,
+} from '../sync-client';
 
 const money = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 function formatMoney(minor: bigint | number) {
@@ -122,6 +135,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
   const [savedAt, setSavedAt] = React.useState<string | null>(null);
   const [viewingPaidOrder, setViewingPaidOrder] = React.useState<{
     invoiceId: string;
+    status?: 'finalized' | 'completed' | 'voided';
     snapshot?: CustomerInvoiceSnapshot;
     lineTotalsMinor: number[];
     subtotalMinor: number;
@@ -129,10 +143,20 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     deliveryFeeMinor: number;
     totalMinor: number;
   } | null>(null);
+  const [voidModalOpen, setVoidModalOpen] = React.useState(false);
+  const [voidReason, setVoidReason] = React.useState('');
+  const [voidError, setVoidError] = React.useState('');
+  const voidInFlightRef = React.useRef(false);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
   const [notice, setNotice] = React.useState('');
   const [paymentOpen, setPaymentOpen] = React.useState(false);
+  const [modifierPicker, setModifierPicker] = React.useState<{
+    product: PosVariant;
+    lineId: string | null;
+    selectedIds: string[];
+    error: string;
+  } | null>(null);
   const [payments, setPayments] = React.useState<PaymentEntry[]>([]);
   const [clock, setClock] = React.useState(new Date());
   const draftSignatureRef = React.useRef('');
@@ -140,6 +164,9 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
   const [inventoryOpen, setInventoryOpen] = React.useState(false);
   const [printingOpen, setPrintingOpen] = React.useState(false);
   const [managementPage, setManagementPage] = React.useState<ManagementPageName | null>(null);
+  const [ordersRefreshKey, setOrdersRefreshKey] = React.useState(0);
+  const dataSourceRef = React.useRef<'cloud' | 'offline' | null>(null);
+  dataSourceRef.current = data?.dataSource ?? null;
   const loadProfitReport = React.useCallback(
     async (query: ReportQuery): Promise<ProfitReport> => {
       if (!accessToken || !navigator.onLine)
@@ -161,12 +188,165 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
   const [syncState, setSyncState] = React.useState<LocalSyncSummary>({
     pending: 0,
     pendingMaterialization: 0,
+    pendingDownload: 0,
+    appliedInboundCount: 0,
+    completedOrders: [],
     failed: 0,
+    offline: !navigator.onLine,
     lastSuccessAt: null,
+    lastPullAt: null,
+    lastError: null,
     busy: false,
     message: '',
   });
+  const [syncPanelOpen, setSyncPanelOpen] = React.useState(false);
+  const [syncErrors, setSyncErrors] = React.useState<LocalSyncError[]>([]);
+  const [toasts, setToasts] = React.useState<Array<{ id: string; message: string }>>([]);
+  const syncBusyRef = React.useRef(false);
   const searchRef = React.useRef<HTMLInputElement>(null);
+  const draftIdRef = React.useRef<string | null>(null);
+  draftIdRef.current = draftId;
+  const viewingPaidRef = React.useRef(false);
+  viewingPaidRef.current = Boolean(viewingPaidOrder);
+  const checkoutInFlightRef = React.useRef(false);
+  const webFeedCursorRef = React.useRef<number | null>(null);
+  const seenCompletedRef = React.useRef<Set<string>>(new Set());
+  const toastTimersRef = React.useRef<Map<string, number>>(new Map());
+
+  const dismissToast = React.useCallback((toastId: string) => {
+    const timer = toastTimersRef.current.get(toastId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(toastId);
+    }
+    setToasts((current) => current.filter((item) => item.id !== toastId));
+  }, []);
+
+  const pushToast = React.useCallback(
+    (toastId: string, message: string) => {
+      setToasts((current) =>
+        current.some((item) => item.id === toastId)
+          ? current
+          : [...current.slice(-3), { id: toastId, message }],
+      );
+      const existing = toastTimersRef.current.get(toastId);
+      if (existing !== undefined) window.clearTimeout(existing);
+      toastTimersRef.current.set(
+        toastId,
+        window.setTimeout(() => dismissToast(toastId), 8_000),
+      );
+    },
+    [dismissToast],
+  );
+
+  React.useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  const switchOpenOrderToCompleted = React.useCallback(
+    async (completedOrderId: string) => {
+      if (draftIdRef.current !== completedOrderId || viewingPaidRef.current) return;
+      if (checkoutInFlightRef.current) return;
+      const detail = await loadOrderDetail(grant, completedOrderId, accessToken).catch(() => null);
+      if (
+        !detail ||
+        draftIdRef.current !== completedOrderId ||
+        viewingPaidRef.current ||
+        checkoutInFlightRef.current
+      )
+        return;
+      if (detail.kind === 'finalized' && detail.snapshot) {
+        try {
+          const snapshot = cloudInvoicePrintSnapshot(detail.snapshot);
+          const raw =
+            typeof detail.snapshot === 'string'
+              ? (JSON.parse(detail.snapshot) as Record<string, unknown>)
+              : (detail.snapshot as Record<string, unknown>);
+          const savedItems = Array.isArray(raw.items) ? raw.items : [];
+          setPaymentOpen(false);
+          setDraftId(completedOrderId);
+          setOrderNumber(snapshot.orderNumber);
+          if (['dine_in', 'takeaway', 'delivery'].includes(snapshot.orderType))
+            setOrderType(snapshot.orderType as DraftInput['orderType']);
+          setCustomer(
+            snapshot.customerName
+              ? {
+                  id: '',
+                  name: snapshot.customerName,
+                  phone: snapshot.customerPhone ?? null,
+                  email: null,
+                }
+              : null,
+          );
+          setDeliveryFee(decimalInput(BigInt(snapshot.deliveryFeeMinor)));
+          setDiscount(decimalInput(BigInt(snapshot.discountMinor)));
+          setLines(
+            snapshot.lines.map((line, index) => ({
+              id: String(
+                (savedItems[index] as Record<string, unknown> | undefined)?.id ??
+                  crypto.randomUUID(),
+              ),
+              variantId: String(
+                (savedItems[index] as Record<string, unknown> | undefined)?.productVariantId ?? '',
+              ),
+              productName: line.productName,
+              variantName: line.variantName,
+              quantity: line.quantity,
+              unitPriceMinor: BigInt(line.unitPriceMinor),
+              taxRateBasisPoints: 0,
+              taxRateName: line.taxName ?? null,
+              notes: String(
+                (savedItems[index] as Record<string, unknown> | undefined)?.notes ?? '',
+              ),
+              modifiers: (line.modifiers ?? []).map((mod, modIndex) => ({
+                id: `${String((savedItems[index] as Record<string, unknown> | undefined)?.id ?? index)}-mod-${modIndex}`,
+                name: mod.name,
+                priceDeltaMinor: BigInt(mod.priceDeltaMinor ?? 0),
+              })),
+            })),
+          );
+          setTaxRateId('');
+          setSavedAt(formatLocalTime(snapshot.issuedAt));
+          setViewingPaidOrder({
+            invoiceId: detail.invoiceId,
+            status: detail.status === 'completed' ? 'completed' : 'finalized',
+            snapshot,
+            lineTotalsMinor: snapshot.lines.map((line) => line.lineTotalMinor),
+            subtotalMinor: snapshot.subtotalMinor,
+            taxMinor: snapshot.taxMinor,
+            deliveryFeeMinor: snapshot.deliveryFeeMinor,
+            totalMinor: snapshot.totalMinor,
+          });
+          setNotice(
+            detail.completedByName
+              ? `Order completed by ${detail.completedByName} · Invoice ${detail.invoiceNumber}`
+              : `Order completed · Invoice ${detail.invoiceNumber}`,
+          );
+        } catch {
+          // If snapshot parsing fails, still leave the order safely blocked via refresh.
+        }
+      } else if (detail.kind === 'finalized') {
+        const local = await loadPaidOrderLocal(grant, completedOrderId).catch(() => null);
+        if (!local) return;
+        setPaymentOpen(false);
+        setViewingPaidOrder({
+          invoiceId: detail.invoiceId,
+          status: detail.status === 'completed' ? 'completed' : 'finalized',
+          lineTotalsMinor: local.lineTotalsMinor,
+          subtotalMinor: local.subtotalMinor,
+          taxMinor: local.taxMinor,
+          deliveryFeeMinor: Number(local.input.deliveryFeeMinor),
+          totalMinor: local.totalMinor,
+        });
+        setNotice(`Order completed · Invoice ${detail.invoiceNumber}`);
+      }
+    },
+    [accessToken, grant],
+  );
 
   const refresh = React.useCallback(async () => {
     if (!hasLoadedData.current) setLoading(true);
@@ -192,56 +372,174 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     const timer = window.setInterval(() => setClock(new Date()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
-  React.useEffect(() => {
-    if (data?.dataSource !== 'cloud') return;
-    const timer = window.setInterval(() => {
-      if (navigator.onLine) void refresh();
-    }, 60_000);
-    return () => window.clearInterval(timer);
-  }, [data?.dataSource, refresh]);
-  const runSync = React.useCallback(async () => {
-    if (!grant.permissions.includes('sync.upload') || !navigator.onLine || syncState.busy) return;
-    setSyncState((current) => ({ ...current, busy: true, message: 'Uploading pending events…' }));
-    try {
-      const summary = await synchronizeOutbox({
-        organizationId: grant.organizationId,
-        branchId: grant.branchId ?? '',
-        userId: grant.userId,
-        csrfToken,
-        accessToken: accessToken ?? '',
-        canPull: grant.permissions.includes('sync.pull'),
-      });
-      setSyncState(summary);
-      if (
-        summary.message?.includes('acknowledged') ||
-        summary.message === 'No pending local events.'
-      )
-        await refresh();
-    } catch (cause) {
-      setSyncState({
-        ...(await syncSummary()),
-        message: cause instanceof Error ? cause.message : 'Synchronization failed.',
-      });
-    }
-  }, [accessToken, csrfToken, grant, syncState.busy]);
+  const runSync = React.useCallback(
+    async (options?: { manual?: boolean }) => {
+      if (syncBusyRef.current) return;
+      if (!navigator.onLine) {
+        const base = await syncSummary().catch(() => null);
+        setSyncState((current) => ({
+          ...(base ?? current),
+          offline: true,
+          busy: false,
+          message: 'Offline; local changes stay queued.',
+        }));
+        return;
+      }
+      syncBusyRef.current = true;
+      setSyncState((current) => ({
+        ...current,
+        offline: false,
+        busy: true,
+        message: options?.manual ? 'Refreshing…' : 'Syncing…',
+      }));
+      try {
+        if (grant.permissions.includes('sync.upload') || grant.permissions.includes('sync.pull')) {
+          const summary = await synchronizeOutbox({
+            organizationId: grant.organizationId,
+            branchId: grant.branchId ?? '',
+            userId: grant.userId,
+            csrfToken,
+            accessToken: accessToken ?? '',
+            canPull: grant.permissions.includes('sync.pull'),
+            manual: Boolean(options?.manual),
+          });
+          setSyncState(summary);
+          const newlyCompleted = extractNewCompletedEvents(
+            (summary.completedOrders ?? []).map((item) => ({
+              id: item.eventId,
+              eventType: 'order.completed',
+              aggregateId: item.orderId,
+              orderNumber: item.orderNumber,
+              actorUserId: item.actorUserId,
+              actorName: item.actorName,
+            })),
+            seenCompletedRef.current,
+          );
+          if (accessToken && navigator.onLine) {
+            const after = webFeedCursorRef.current ?? 0;
+            const feedRes = await fetch(
+              `${import.meta.env.VITE_API_URL ?? 'http://localhost:4000'}/api/sync/web/changes?after=${encodeURIComponent(String(after))}&limit=50`,
+              { headers: { authorization: `Bearer ${accessToken}` } },
+            ).catch(() => null);
+            if (feedRes?.ok) {
+              const feed = (await feedRes.json().catch(() => null)) as {
+                cursor?: number;
+                latestCursor?: number;
+                events?: Array<{
+                  id: string;
+                  eventType: string;
+                  aggregateId: string | null;
+                  orderNumber?: string | null;
+                  actorUserId?: string | null;
+                  actorName?: string | null;
+                }>;
+              } | null;
+              if (feed) {
+                if (webFeedCursorRef.current === null) {
+                  webFeedCursorRef.current = Number(feed.latestCursor ?? 0);
+                } else {
+                  webFeedCursorRef.current = Math.max(
+                    webFeedCursorRef.current,
+                    Number(feed.cursor ?? webFeedCursorRef.current),
+                  );
+                  newlyCompleted.push(
+                    ...extractNewCompletedEvents(feed.events, seenCompletedRef.current),
+                  );
+                }
+              }
+            }
+          }
+          if (
+            summary.appliedInboundCount > 0 ||
+            newlyCompleted.length > 0 ||
+            options?.manual ||
+            dataSourceRef.current === 'cloud'
+          ) {
+            await refresh();
+            setOrdersRefreshKey((current) => current + 1);
+          }
+          for (const item of newlyCompleted) {
+            const msg = formatRemoteCompletionToast({
+              actorUserId: item.actorUserId,
+              actorName: item.actorName,
+              currentUserId: grant.userId,
+              orderNumber: item.orderNumber,
+            });
+            if (msg) pushToast(item.eventId, msg);
+            if (draftIdRef.current === item.orderId) {
+              void switchOpenOrderToCompleted(item.orderId);
+            }
+          }
+          if (syncPanelOpen) {
+            setSyncErrors(await loadLocalSyncErrors().catch(() => []));
+          }
+        } else {
+          await refresh();
+          setOrdersRefreshKey((current) => current + 1);
+          setSyncState((current) => ({
+            ...current,
+            offline: false,
+            lastSuccessAt: new Date().toISOString(),
+            busy: false,
+            message: 'Up to date.',
+          }));
+        }
+      } catch (cause) {
+        const base = await syncSummary().catch(() => null);
+        const msg = cause instanceof Error ? cause.message : 'Synchronization failed.';
+        setSyncState((current) => ({
+          ...(base ?? current),
+          offline: !navigator.onLine,
+          lastError: msg,
+          busy: false,
+          message: msg,
+        }));
+      } finally {
+        syncBusyRef.current = false;
+      }
+    },
+    [accessToken, csrfToken, grant, pushToast, refresh, switchOpenOrderToCompleted, syncPanelOpen],
+  );
   React.useEffect(() => {
     void syncSummary()
       .then(setSyncState)
       .catch(() => undefined);
-    if (!grant.permissions.includes('sync.upload')) return;
-    const timer = window.setInterval(() => void runSync(), 30_000);
-    return () => window.clearInterval(timer);
-  }, [grant.permissions, runSync]);
-  React.useEffect(() => {
-    const up = () => {
-      void refresh();
+    if (navigator.onLine) void runSync();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden' || !navigator.onLine) return;
       void runSync();
+    }, DESKTOP_SYNC_INTERVAL_MS);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) void runSync();
     };
-    window.addEventListener('online', up);
+    const onUp = () => {
+      void refresh();
+      void runSync({ manual: true });
+    };
+    const onDown = () => {
+      setSyncState((current) => ({
+        ...current,
+        offline: true,
+        busy: false,
+        message: 'Offline; local changes stay queued.',
+      }));
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onUp);
+    window.addEventListener('offline', onDown);
     return () => {
-      window.removeEventListener('online', up);
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onUp);
+      window.removeEventListener('offline', onDown);
     };
   }, [refresh, runSync]);
+  React.useEffect(() => {
+    if (!syncPanelOpen) return;
+    void loadLocalSyncErrors()
+      .then(setSyncErrors)
+      .catch(() => setSyncErrors([]));
+  }, [syncPanelOpen]);
   React.useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (
@@ -263,6 +561,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
         void beginCheckout();
       }
       if (event.key === 'Escape' && paymentOpen) setPaymentOpen(false);
+      if (event.key === 'Escape' && modifierPicker) setModifierPicker(null);
     }
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
@@ -345,6 +644,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           notes: line.notes,
           modifiers: line.modifiers.map((modifier) => ({
             id: modifier.id,
+            modifierId: modifier.modifierId ?? null,
             name: modifier.name,
             priceDeltaMinor: modifier.priceDeltaMinor.toString(),
           })),
@@ -386,6 +686,34 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       setError(`${product.productName} is unavailable because recipe stock is insufficient.`);
       return;
     }
+    const groups = product.modifierGroups ?? [];
+    if (groups.length > 0) {
+      const existing = lines.find((line) => line.variantId === product.id);
+      const existingPrinted =
+        existing && data?.kitchenPrintJobs.some((job) => job.order_item_id === existing.id);
+      if (existing && existingPrinted) {
+        setError('');
+        setNotice('');
+        setSavedAt(null);
+        setLines((current) =>
+          current.map((line) =>
+            line.id === existing.id ? { ...line, quantity: line.quantity + 1 } : line,
+          ),
+        );
+        return;
+      }
+      setModifierPicker({
+        product,
+        lineId: existing?.id ?? null,
+        selectedIds: existing
+          ? existing.modifiers
+              .map((mod) => mod.modifierId)
+              .filter((id): id is string => Boolean(id))
+          : [],
+        error: '',
+      });
+      return;
+    }
     setError('');
     setNotice('');
     setSavedAt(null);
@@ -403,6 +731,117 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
         modifiers: [],
       }),
     );
+  }
+  function openLineModifiers(line: PosDraftLine) {
+    const product = data?.products.find((p) => p.id === line.variantId);
+    if (!product || !(product.modifierGroups?.length ?? 0)) return;
+    if (data?.kitchenPrintJobs.some((job) => job.order_item_id === line.id)) {
+      setError('Modifiers on an already printed item cannot be changed.');
+      return;
+    }
+    setModifierPicker({
+      product,
+      lineId: line.id,
+      selectedIds: line.modifiers
+        .map((mod) => mod.modifierId)
+        .filter((id): id is string => Boolean(id)),
+      error: '',
+    });
+  }
+  function togglePickerModifier(group: ModifierGroupCatalog, modifierId: string) {
+    setModifierPicker((current) => {
+      if (!current) return current;
+      const groupIds = new Set(group.modifiers.map((m) => m.id));
+      const already = current.selectedIds.includes(modifierId);
+      let next: string[];
+      if (group.maxSelect === 1) {
+        next = already
+          ? current.selectedIds.filter((id) => id !== modifierId)
+          : [...current.selectedIds.filter((id) => !groupIds.has(id)), modifierId];
+      } else if (already) {
+        next = current.selectedIds.filter((id) => id !== modifierId);
+      } else {
+        const currentInGroup = current.selectedIds.filter((id) => groupIds.has(id)).length;
+        if (group.maxSelect !== null && currentInGroup >= group.maxSelect) {
+          return {
+            ...current,
+            error: `Select at most ${group.maxSelect} option(s) for ${group.name}.`,
+          };
+        }
+        next = [...current.selectedIds, modifierId];
+      }
+      return { ...current, selectedIds: next, error: '' };
+    });
+  }
+  function confirmModifiers(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!modifierPicker) return;
+    const { product, lineId, selectedIds } = modifierPicker;
+    const groups = product.modifierGroups ?? [];
+    for (const group of groups) {
+      const groupIds = new Set(group.modifiers.map((m) => m.id));
+      const count = selectedIds.filter((id) => groupIds.has(id)).length;
+      const requiredMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
+      if (count < requiredMin) {
+        setModifierPicker({
+          ...modifierPicker,
+          error: `Select at least ${requiredMin} option(s) for ${group.name}.`,
+        });
+        return;
+      }
+      if (group.maxSelect !== null && count > group.maxSelect) {
+        setModifierPicker({
+          ...modifierPicker,
+          error: `Select at most ${group.maxSelect} option(s) for ${group.name}.`,
+        });
+        return;
+      }
+    }
+    const existingLine = lineId ? lines.find((line) => line.id === lineId) : undefined;
+    const priorByCatalogId = new Map(
+      (existingLine?.modifiers ?? [])
+        .filter((mod) => mod.modifierId)
+        .map((mod) => [mod.modifierId!, mod]),
+    );
+    const chosen: PosDraftLine['modifiers'] = [];
+    for (const group of groups) {
+      for (const option of group.modifiers) {
+        if (selectedIds.includes(option.id)) {
+          const prior = priorByCatalogId.get(option.id);
+          chosen.push({
+            id: prior?.id ?? crypto.randomUUID(),
+            modifierId: option.id,
+            name: option.name,
+            priceDeltaMinor: BigInt(option.priceDeltaMinor),
+          });
+        }
+      }
+    }
+    setError('');
+    setNotice('');
+    setSavedAt(null);
+    setLines((current) =>
+      existingLine
+        ? current.map((line) =>
+            line.id === existingLine.id ? { ...line, modifiers: chosen } : line,
+          )
+        : [
+            ...current,
+            {
+              id: crypto.randomUUID(),
+              variantId: product.id,
+              productName: product.productName,
+              variantName: product.name,
+              quantity: 1,
+              unitPriceMinor: BigInt(product.priceMinor),
+              taxRateBasisPoints: selectedTax?.rateBasisPoints ?? 0,
+              taxRateName: selectedTax?.name ?? null,
+              notes: '',
+              modifiers: chosen,
+            },
+          ],
+    );
+    setModifierPicker(null);
   }
 
   function quantity(id: string, amount: number) {
@@ -606,6 +1045,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
         // Checkout must continue even if the OS print window cannot be opened.
       }
     }
+    checkoutInFlightRef.current = true;
     setBusy(true);
     setError('');
     try {
@@ -616,6 +1056,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       }));
       const invoice = await finalizeOrder(grant, draftId, totals.totalMinor, parsed, accessToken);
       await completePaidOrder(grant, draftId, accessToken);
+      seenCompletedRef.current.add(`order:${draftId}`);
       setPaymentOpen(false);
       setNotice(`Order ${orderNumber ?? ''} completed. Preparing invoice…`);
       setLines([]);
@@ -643,6 +1084,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       invoiceWindow?.close();
       setError(cause instanceof Error ? cause.message : 'Order finalization failed.');
     } finally {
+      checkoutInFlightRef.current = false;
       setBusy(false);
     }
   }
@@ -694,6 +1136,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
             printWindow,
             buildKitchenTicketHtml(ticket),
             `Kitchen-${ticket.orderNumber}-${ticket.productName}`,
+            ticket.paperWidthMm,
           );
           setNotice(
             'Kitchen ticket opened in the Windows print dialog without requiring a customer address. This unsaved offline delivery print is not in app print history yet; add delivery details to save or invoice the order.',
@@ -711,6 +1154,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           printWindow,
           buildKitchenTicketHtml(ticket),
           `Kitchen-${ticket.orderNumber}-${ticket.productName}`,
+          ticket.paperWidthMm,
         );
         setNotice(
           'Kitchen ticket was submitted to the system print dialog. Physical printing is not confirmed, and cloud print history is not recorded yet.',
@@ -732,6 +1176,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
             printWindow,
             buildKitchenTicketHtml(ticket),
             `Kitchen-${ticket.orderNumber}-${ticket.productName}`,
+            ticket.paperWidthMm,
           );
           setNotice(
             'Kitchen ticket opened in the Windows print dialog. Choose an installed printer there; this print is not in app print history because no printer is configured.',
@@ -757,6 +1202,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           printWindow,
           job.html,
           `Kitchen-${job.ticket.orderNumber}-${job.ticket.productName}`,
+          job.ticket.paperWidthMm,
         );
         await recordKitchenPrintAttempt(grant, job.jobId, { status: 'submitted' });
         setNotice(
@@ -810,6 +1256,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           target,
           buildCustomerInvoiceHtml(cloudSnapshot),
           `Invoice-${cloudSnapshot.invoiceNumber}`,
+          cloudSnapshot.paperWidthMm,
         );
         setNotice('Invoice opened in the Windows print dialog. Choose an installed printer there.');
         return;
@@ -824,6 +1271,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
             printWindow,
             buildCustomerInvoiceHtml(cause.snapshot),
             `Invoice-${cause.snapshot.invoiceNumber}`,
+            cause.snapshot.paperWidthMm,
           );
           setNotice(
             'Invoice opened in the Windows print dialog. Choose an installed printer there; this print is not in app print history because no printer is configured.',
@@ -844,7 +1292,12 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       }
       try {
         if (!printWindow) throw windowError ?? new Error('Print window could not be opened.');
-        await submitPrintDocument(printWindow, job.html, `Invoice-${job.snapshot.invoiceNumber}`);
+        await submitPrintDocument(
+          printWindow,
+          job.html,
+          `Invoice-${job.snapshot.invoiceNumber}`,
+          job.snapshot.paperWidthMm,
+        );
         await recordInvoicePrintAttempt(grant, job.jobId, { status: 'submitted' });
         setNotice('Invoice submitted to the system print dialog; paper output is not confirmed.');
       } catch (cause) {
@@ -912,7 +1365,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
   }
 
   async function openPaidOrder(
-    order: Omit<PosOrderSummary, 'status'> & { status: 'finalized' | 'completed' },
+    order: Omit<PosOrderSummary, 'status'> & { status: 'finalized' | 'completed' | 'voided' },
   ) {
     if (!data) return;
     setBusy(true);
@@ -973,7 +1426,11 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
             taxRateBasisPoints: 0,
             taxRateName: line.taxName ?? null,
             notes: String((savedItems[index] as Record<string, unknown> | undefined)?.notes ?? ''),
-            modifiers: [],
+            modifiers: (line.modifiers ?? []).map((mod, modIndex) => ({
+              id: `${order.id}-${index}-mod-${modIndex}`,
+              name: mod.name,
+              priceDeltaMinor: BigInt(mod.priceDeltaMinor ?? 0),
+            })),
           })),
         };
       } else {
@@ -1003,13 +1460,70 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       setSavedAt(snapshot ? formatLocalTime(snapshot.issuedAt) : 'Paid order');
       setViewingPaidOrder({
         invoiceId: order.invoice_id!,
+        status: order.status,
         ...persistedTotals,
         ...(snapshot ? { snapshot } : {}),
       });
-      setNotice('Paid order opened in view-only mode.');
+      setNotice(
+        order.status === 'voided'
+          ? 'Voided & refunded order opened in view-only mode.'
+          : order.status === 'completed'
+            ? 'Completed order opened in view-only mode.'
+            : 'Paid order opened in view-only mode.',
+      );
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Paid order could not be opened.');
     } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitVoidOrder(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!viewingPaidOrder || !draftId || voidInFlightRef.current) return;
+    if (viewingPaidOrder.status === 'voided') return;
+    if (!grant.permissions.includes('pos.order.void')) {
+      setVoidError('You do not have permission to void orders.');
+      return;
+    }
+    const trimmed = voidReason.trim();
+    if (!trimmed) {
+      setVoidError('Enter a reason before voiding and refunding this order.');
+      return;
+    }
+    voidInFlightRef.current = true;
+    setBusy(true);
+    setVoidError('');
+    setError('');
+    try {
+      if (data?.dataSource === 'cloud') {
+        if (!navigator.onLine || !accessToken) {
+          throw new Error('Reconnect to the ERP to void this cloud order.');
+        }
+        await voidCloudOrder(grant, accessToken, draftId, trimmed);
+        setNotice(
+          `Order ${orderNumber ?? ''} voided and refunded in the cloud; stock movements reversed.`,
+        );
+      } else {
+        await voidOrder(grant, draftId, trimmed);
+        setNotice(
+          navigator.onLine
+            ? `Order ${orderNumber ?? ''} voided and refunded locally; stock reversed and queued to sync.`
+            : `Order ${orderNumber ?? ''} voided and refunded offline; stock reversed and queued for sync.`,
+        );
+      }
+      setViewingPaidOrder((current) => (current ? { ...current, status: 'voided' } : current));
+      setVoidModalOpen(false);
+      setVoidReason('');
+      setOrdersRefreshKey((k) => k + 1);
+      await refresh();
+      if (data?.dataSource !== 'cloud' && navigator.onLine) {
+        void runSync();
+      }
+    } catch (cause) {
+      setVoidError(readableError(cause, 'Order could not be voided.'));
+    } finally {
+      voidInFlightRef.current = false;
       setBusy(false);
     }
   }
@@ -1237,6 +1751,109 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           <NavigationIcon name="printer" />
         </button>
       )}
+      <div className="sync-control">
+        <button
+          type="button"
+          className="sync-status-pill"
+          aria-expanded={syncPanelOpen}
+          aria-live="polite"
+          title={syncState.lastError || syncState.message || 'Synchronization status'}
+          onClick={() => setSyncPanelOpen((open) => !open)}
+        >
+          <span
+            className={
+              syncState.offline
+                ? 'status-dot offline'
+                : syncState.failed > 0
+                  ? 'status-dot warn'
+                  : 'status-dot online'
+            }
+          />
+          <span>
+            {syncState.busy
+              ? 'Syncing…'
+              : syncState.offline
+                ? 'Offline'
+                : syncState.lastSuccessAt
+                  ? `Synced ${new Date(syncState.lastSuccessAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                  : 'Ready'}
+          </span>
+          {(syncState.pending > 0 || syncState.pendingMaterialization > 0) && (
+            <small className="sync-badge">
+              ↑{syncState.pending + syncState.pendingMaterialization}
+            </small>
+          )}
+          {syncState.pendingDownload > 0 && (
+            <small className="sync-badge">↓{syncState.pendingDownload}</small>
+          )}
+          {syncState.failed > 0 && (
+            <small className="sync-badge sync-badge-error">!{syncState.failed}</small>
+          )}
+        </button>
+        <button
+          type="button"
+          className="sync-refresh-button"
+          disabled={syncState.busy}
+          aria-label="Refresh Now"
+          onClick={() => void runSync({ manual: true })}
+        >
+          <Icon name="refresh" />
+          <span>{syncState.busy ? 'Syncing…' : 'Refresh Now'}</span>
+        </button>
+        {syncPanelOpen && (
+          <div className="sync-popover" role="region" aria-label="Sync details">
+            <div className="sync-popover-row">
+              <strong>Sync status</strong>
+              <button
+                type="button"
+                className="sync-popover-close"
+                aria-label="Close sync details"
+                onClick={() => setSyncPanelOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="sync-popover-msg">
+              {syncState.message || (syncState.offline ? 'Offline' : 'Up to date.')}
+            </p>
+            <dl className="sync-popover-stats">
+              <div>
+                <dt>Pending upload</dt>
+                <dd>{syncState.pending}</dd>
+              </div>
+              <div>
+                <dt>Awaiting cloud apply</dt>
+                <dd>{syncState.pendingMaterialization}</dd>
+              </div>
+              <div>
+                <dt>Pending download</dt>
+                <dd>{syncState.pendingDownload}</dd>
+              </div>
+              <div>
+                <dt>Unresolved errors</dt>
+                <dd>{syncState.failed}</dd>
+              </div>
+            </dl>
+            {syncErrors.length > 0 && (
+              <ul className="sync-error-list">
+                {syncErrors.slice(0, 5).map((item) => (
+                  <li key={item.event_id + item.error_code}>
+                    <strong>{item.error_code}</strong>: {item.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <button
+              type="button"
+              className="button button-secondary button-wide"
+              disabled={syncState.busy || syncState.offline}
+              onClick={() => void runSync({ manual: true })}
+            >
+              {syncState.busy ? 'Syncing…' : 'Retry sync'}
+            </button>
+          </div>
+        )}
+      </div>
       <div className="clock-block">
         <strong>{clock.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong>
         <span>
@@ -1326,6 +1943,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           grant={grant}
           token={accessToken}
           tables={data.tables}
+          refreshKey={ordersRefreshKey}
           onOpen={(order) => {
             setManagementPage(null);
             if (order.status === 'draft') void reopenDraft(order.id);
@@ -1461,6 +2079,9 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                     <span className="product-category">{product.categoryName}</span>
                     <strong>{product.productName}</strong>
                     <small>{product.name}</small>
+                    {!!product.modifierGroups?.length && (
+                      <small className="product-mod-hint">Options available</small>
+                    )}
                     <span className="product-price">{formatMoney(product.priceMinor)}</span>
                   </button>
                 ))}
@@ -1523,7 +2144,15 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           </section>
 
           <aside className={`ticket-panel ${viewingPaidOrder ? 'paid-order-view' : ''}`}>
-            {viewingPaidOrder && <div className="read-only-banner">Paid order · View only</div>}
+            {viewingPaidOrder && (
+              <div className="read-only-banner">
+                {viewingPaidOrder.status === 'voided'
+                  ? 'Voided & refunded · View only'
+                  : viewingPaidOrder.status === 'completed'
+                    ? 'Completed order · View only'
+                    : 'Paid order · View only'}
+              </div>
+            )}
             <div className="ticket-meta">
               <div className="meta-control customer-control">
                 <span className="customer-avatar">
@@ -1675,8 +2304,25 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                         {line.modifiers.map((modifier) => (
                           <small className="modifier-label" key={modifier.id}>
                             + {modifier.name}
+                            {modifier.priceDeltaMinor !== 0n
+                              ? ` (+${formatMoney(modifier.priceDeltaMinor)})`
+                              : ''}
                           </small>
                         ))}
+                        {!viewingPaidOrder &&
+                          !data.kitchenPrintJobs.some((job) => job.order_item_id === line.id) &&
+                          Boolean(
+                            data.products.find((p) => p.id === line.variantId)?.modifierGroups
+                              ?.length,
+                          ) && (
+                            <button
+                              type="button"
+                              className="modifier-edit-button"
+                              onClick={() => openLineModifiers(line)}
+                            >
+                              Edit modifiers
+                            </button>
+                          )}
                         <textarea
                           value={line.notes}
                           readOnly={!!viewingPaidOrder}
@@ -1853,15 +2499,32 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
               )}
               <div className="ticket-actions">
                 {viewingPaidOrder ? (
-                  <button
-                    className="button button-primary checkout-button"
-                    disabled={busy || !grant.permissions.includes('printing.invoice')}
-                    onClick={() =>
-                      void printInvoice(viewingPaidOrder.invoiceId, viewingPaidOrder.snapshot)
-                    }
-                  >
-                    <span>Print invoice</span>
-                  </button>
+                  <div className="paid-order-actions">
+                    <button
+                      className="button button-primary checkout-button"
+                      disabled={busy || !grant.permissions.includes('printing.invoice')}
+                      onClick={() =>
+                        void printInvoice(viewingPaidOrder.invoiceId, viewingPaidOrder.snapshot)
+                      }
+                    >
+                      <span>Print invoice</span>
+                    </button>
+                    {viewingPaidOrder.status !== 'voided' &&
+                      grant.permissions.includes('pos.order.void') && (
+                        <button
+                          type="button"
+                          className="button button-danger"
+                          disabled={busy}
+                          onClick={() => {
+                            setVoidReason('');
+                            setVoidError('');
+                            setVoidModalOpen(true);
+                          }}
+                        >
+                          Void / Refund
+                        </button>
+                      )}
+                  </div>
                 ) : (
                   <>
                     <button
@@ -1882,6 +2545,109 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           </aside>
         </main>
 
+        {modifierPicker && (
+          <div
+            className="modal-backdrop"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setModifierPicker(null);
+            }}
+          >
+            <form
+              className="customer-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Modifiers for ${modifierPicker.product.productName}`}
+              onSubmit={confirmModifiers}
+            >
+              <div className="modal-header">
+                <div>
+                  <p className="eyebrow">MODIFIERS</p>
+                  <h2>{modifierPicker.product.productName}</h2>
+                </div>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Close modifier picker"
+                  onClick={() => setModifierPicker(null)}
+                >
+                  <Icon name="close" />
+                </button>
+              </div>
+              <p className="modifier-price-preview">
+                {modifierPicker.product.name} ·{' '}
+                <strong>
+                  {formatMoney(
+                    BigInt(modifierPicker.product.priceMinor) +
+                      (modifierPicker.product.modifierGroups ?? []).reduce(
+                        (sum, group) =>
+                          sum +
+                          group.modifiers
+                            .filter((opt) => modifierPicker.selectedIds.includes(opt.id))
+                            .reduce((acc, opt) => acc + BigInt(opt.priceDeltaMinor), 0n),
+                        0n,
+                      ),
+                  )}
+                </strong>
+              </p>
+              {(modifierPicker.product.modifierGroups ?? []).map((group) => {
+                const requiredMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
+                const ruleLabel = [
+                  requiredMin > 0 ? `Required (min ${requiredMin})` : 'Optional',
+                  group.maxSelect !== null ? `max ${group.maxSelect}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                return (
+                  <fieldset className="modifier-group" key={group.id}>
+                    <legend>
+                      {group.name} · {ruleLabel}
+                    </legend>
+                    {group.modifiers.map((option) => {
+                      const checked = modifierPicker.selectedIds.includes(option.id);
+                      const isSingleRequired = group.maxSelect === 1 && requiredMin === 1;
+                      return (
+                        <label className="modifier-option" key={option.id}>
+                          <span>
+                            <input
+                              type={isSingleRequired ? 'radio' : 'checkbox'}
+                              name={`mod-group-${group.id}`}
+                              checked={checked}
+                              onChange={() => togglePickerModifier(group, option.id)}
+                            />
+                            <span>{option.name}</span>
+                          </span>
+                          <b>
+                            {option.priceDeltaMinor
+                              ? `+${formatMoney(option.priceDeltaMinor)}`
+                              : 'Included'}
+                          </b>
+                        </label>
+                      );
+                    })}
+                  </fieldset>
+                );
+              })}
+              {modifierPicker.error && (
+                <p className="error-banner compact" role="alert">
+                  {modifierPicker.error}
+                </p>
+              )}
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  onClick={() => setModifierPicker(null)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="button button-primary">
+                  {modifierPicker.lineId ? 'Update item' : 'Add to order'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
         {paymentOpen && totals && (
           <div
             className="modal-backdrop"
@@ -2036,6 +2802,87 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           </div>
         )}
 
+        {voidModalOpen && viewingPaidOrder && (
+          <div
+            className="modal-backdrop"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget && !busy) setVoidModalOpen(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !busy) setVoidModalOpen(false);
+            }}
+          >
+            <form
+              className="customer-modal void-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Void and refund order"
+              onSubmit={(event) => void submitVoidOrder(event)}
+            >
+              <div className="modal-header">
+                <div>
+                  <p className="eyebrow">ORDER REVERSAL</p>
+                  <h2>Void &amp; refund order</h2>
+                </div>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Close void dialog"
+                  disabled={busy}
+                  onClick={() => setVoidModalOpen(false)}
+                >
+                  <Icon name="close" />
+                </button>
+              </div>
+              <p className="void-warning">
+                Order <strong>{orderNumber ?? draftId}</strong> (
+                <strong>{formatMoney(viewingPaidOrder.totalMinor)}</strong>) will be marked voided
+                and refunded. Original sale stock movements will be reversed atomically. This action
+                cannot be undone.
+              </p>
+              <label>
+                Reason
+                <textarea
+                  required
+                  maxLength={500}
+                  rows={3}
+                  autoFocus
+                  value={voidReason}
+                  disabled={busy}
+                  placeholder="Enter why this order is being voided and refunded"
+                  onChange={(event) => {
+                    setVoidReason(event.target.value);
+                    if (voidError) setVoidError('');
+                  }}
+                />
+              </label>
+              {voidError && (
+                <p className="error-banner compact" role="alert">
+                  {voidError}
+                </p>
+              )}
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  disabled={busy}
+                  onClick={() => setVoidModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="button button-danger"
+                  disabled={busy || !voidReason.trim()}
+                >
+                  {busy ? 'Voiding…' : 'Confirm void & refund'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {newCustomerOpen && (
           <div className="modal-backdrop">
             <form className="customer-modal" onSubmit={submitCustomer}>
@@ -2111,6 +2958,22 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     <div className="pos-app">
       {header}
       {renderScreen()}
+      {toasts.length > 0 && (
+        <div className="toast-stack" aria-live="polite" aria-atomic="false">
+          {toasts.map((toast) => (
+            <div className="toast-item" role="status" key={toast.id}>
+              <span>{toast.message}</span>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={() => dismissToast(toast.id)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

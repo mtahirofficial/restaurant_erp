@@ -257,11 +257,11 @@ test('SQLite initialization executes all ordered migrations idempotently and rec
   const db = await createDb();
   migrateSqlite(db, migrationsPath);
   const status = sqliteStatus(db, migrationsPath);
-  assert.equal(status.length, 25);
-  assert.equal(status[24]?.version, '025');
+  assert.equal(status.length, 29);
+  assert.equal(status[28]?.version, '029');
   assert.equal(
     sqliteAll<{ name: string }>(db, "SELECT name FROM sqlite_master WHERE type='table'").length,
-    106,
+    109,
   );
   db.close();
 });
@@ -3468,6 +3468,152 @@ test('POS void records a full refund, restores consumed stock and preserves reve
   db.close();
 });
 
+test('POS void supports completed paid orders, captures audit reason, and preserves exact inventory_value_minor across multiple orders', async () => {
+  const db = await createDb();
+  const ids = seedBase(db);
+  db.run('UPDATE orders SET stock_location_id=?,created_by=? WHERE id=?', [
+    ids.location,
+    ids.user,
+    ids.order,
+  ]);
+  for (const [ingredientId, unitCost] of [
+    [ids.ingredient, 2_000_000n],
+    [ids.ingredient2, 3_000_000n],
+  ] as const)
+    receiveStock(db, {
+      organizationId: ids.org,
+      locationId: ids.location,
+      ingredientId,
+      sourceType: 'purchase',
+      sourceId: createRecordId(),
+      quantityScaled: 1_000_000n,
+      unitCostScaled: unitCost,
+    });
+  const at = '2026-12-29T10:00:00.000Z';
+  const order2 = createRecordId();
+  const item2 = createRecordId();
+  db.run(
+    `INSERT INTO orders(id,organization_id,branch_id,device_id,order_number,order_type,status,payment_status,subtotal_minor,tax_minor,total_minor,idempotency_key,stock_location_id,created_by,created_at,updated_at)
+     VALUES(?,?,?,?,'ORD-2','dine_in','draft','unpaid',50000,0,50000,?,?,?, ?,?)`,
+    [order2, ids.org, ids.branch, ids.device, createRecordId(), ids.location, ids.user, at, at],
+  );
+  db.run(
+    `INSERT INTO order_items(id,organization_id,order_id,product_variant_id,quantity,unit_price_minor,line_total_minor,created_at,updated_at)
+     VALUES(?,?,?,?,1,50000,50000,?,?)`,
+    [item2, ids.org, order2, ids.variant, at, at],
+  );
+  // Finalize & complete order 1 (leaves order 2 as an extra historical order later)
+  db.run(
+    'INSERT INTO order_checkout_requests(id,organization_id,order_id,user_id,payments_json,created_at) VALUES(?,?,?,?,?,?)',
+    [
+      createRecordId(),
+      ids.org,
+      ids.order,
+      ids.user,
+      JSON.stringify([
+        { id: createRecordId(), method: 'cash', amountMinor: 50_000, tenderedMinor: 50_000 },
+      ]),
+      at,
+    ],
+  );
+  db.run(
+    'INSERT INTO order_checkout_requests(id,organization_id,order_id,user_id,payments_json,created_at) VALUES(?,?,?,?,?,?)',
+    [
+      createRecordId(),
+      ids.org,
+      order2,
+      ids.user,
+      JSON.stringify([
+        { id: createRecordId(), method: 'cash', amountMinor: 50_000, tenderedMinor: 50_000 },
+      ]),
+      at,
+    ],
+  );
+  const valBeforeVoid = sqliteAll<{ inventory_value_minor: number }>(
+    db,
+    'SELECT inventory_value_minor FROM inventory_costs WHERE location_id=? AND ingredient_id=?',
+    [ids.location, ids.ingredient],
+  )[0]!.inventory_value_minor;
+  const soldValue = sqliteAll<{ quantity_scaled: number; unit_cost_scaled: number }>(
+    db,
+    `SELECT s.quantity_scaled,s.unit_cost_scaled FROM order_item_recipe_snapshots s
+     JOIN order_items oi ON oi.id=s.order_item_id WHERE oi.order_id=? AND s.ingredient_id=?`,
+    [ids.order, ids.ingredient],
+  )[0]!;
+  const expectedRestoreMinor = Math.round(
+    (soldValue.quantity_scaled * soldValue.unit_cost_scaled) / 1_000_000_000_000,
+  );
+  db.run("UPDATE orders SET status='completed',last_actor_user_id=?,updated_at=? WHERE id=?", [
+    ids.user,
+    at,
+    ids.order,
+  ]);
+  db.run(
+    `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
+     VALUES(?,?,?,'order.voided','order',?,?,?,?,?)`,
+    [
+      createRecordId(),
+      ids.org,
+      ids.user,
+      ids.order,
+      'Customer cancelled completed order',
+      at,
+      at,
+      at,
+    ],
+  );
+  const payment = sqliteAll<{ id: string; amount_minor: number; method: string }>(
+    db,
+    'SELECT id,amount_minor,method FROM order_payments WHERE order_id=?',
+    [ids.order],
+  )[0]!;
+  db.run(
+    'INSERT INTO order_void_requests(id,organization_id,order_id,user_id,refunds_json,created_at) VALUES(?,?,?,?,?,?)',
+    [
+      createRecordId(),
+      ids.org,
+      ids.order,
+      ids.user,
+      JSON.stringify([
+        {
+          id: createRecordId(),
+          paymentId: payment.id,
+          amountMinor: payment.amount_minor,
+          method: payment.method,
+        },
+      ]),
+      at,
+    ],
+  );
+  assert.equal(
+    sqliteAll<{ status: string; payment_status: string }>(
+      db,
+      'SELECT status,payment_status FROM orders WHERE id=?',
+      [ids.order],
+    )[0]?.status,
+    'voided',
+  );
+  const valAfterVoid = sqliteAll<{ inventory_value_minor: number }>(
+    db,
+    'SELECT inventory_value_minor FROM inventory_costs WHERE location_id=? AND ingredient_id=?',
+    [ids.location, ids.ingredient],
+  )[0]!.inventory_value_minor;
+  assert.equal(valAfterVoid, valBeforeVoid + expectedRestoreMinor);
+  const voidEvent = sqliteAll<{ payload_version: number; payload: string }>(
+    db,
+    "SELECT payload_version,payload FROM sync_outbox WHERE aggregate_id=? AND event_type='order.voided'",
+    [ids.order],
+  )[0]!;
+  const parsed = JSON.parse(voidEvent.payload);
+  assert.equal(parsed.reason, 'Customer cancelled completed order');
+  assert.deepEqual(validateSyncPayloadContract('order.voided', 2, parsed), {
+    valid: true,
+    error: null,
+    materializationReady: true,
+  });
+  db.close();
+});
+
 test('completed POS orders release their dining table and create a sync event', async () => {
   const db = await createDb();
   const ids = seedBase(db);
@@ -3685,7 +3831,7 @@ test('file-backed SQLite initialization persists migration history', async () =>
     await writeFile(file, Buffer.from(db.export()));
     db.close();
     const reopened = new SQL.Database(await readFile(file));
-    assert.equal(sqliteStatus(reopened, migrationsPath).length, 25);
+    assert.equal(sqliteStatus(reopened, migrationsPath).length, 29);
     reopened.close();
   } finally {
     await rm(dir, { recursive: true, force: true });

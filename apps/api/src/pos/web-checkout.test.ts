@@ -51,7 +51,7 @@ function fixture() {
       unit_price_minor INTEGER,line_total_minor INTEGER,product_name_snapshot TEXT,variant_name_snapshot TEXT,sku_snapshot TEXT,
       notes TEXT,line_discount_minor INTEGER,tax_minor INTEGER,tax_rate_basis_points INTEGER,tax_rate_name_snapshot TEXT,
       created_at TEXT,updated_at TEXT);
-    CREATE TABLE order_item_modifiers(id TEXT PRIMARY KEY,organization_id TEXT,order_item_id TEXT);
+    CREATE TABLE order_item_modifiers(id TEXT PRIMARY KEY,organization_id TEXT,order_item_id TEXT,name_snapshot TEXT,price_delta_minor INTEGER,created_at TEXT);
     CREATE TABLE delivery_details(id TEXT PRIMARY KEY,organization_id TEXT,order_id TEXT UNIQUE,address TEXT,recipient_name TEXT,
       recipient_phone TEXT,delivery_fee_minor INTEGER,status TEXT,created_at TEXT,updated_at TEXT);
     CREATE TABLE stock_movements(id TEXT PRIMARY KEY,organization_id TEXT,location_id TEXT,ingredient_id TEXT,quantity_delta TEXT,
@@ -295,7 +295,14 @@ test('a draft with unsupported item modifiers cannot be paid as an unmodified sa
   const { db, pool } = fixture();
   try {
     seedDraft(db);
-    db.prepare('INSERT INTO order_item_modifiers VALUES(?,?,?)').run(id(34), org, id(31));
+    db.prepare('INSERT INTO order_item_modifiers VALUES(?,?,?,?,?,?)').run(
+      id(34),
+      org,
+      id(31),
+      'Extra cheese',
+      5000,
+      '2026-01-01',
+    );
     await assert.rejects(
       checkoutWebPos(pool, scope, input({ draftOrderId: id(30) })),
       (error: unknown) => error instanceof WebCheckoutError && error.code === 'DRAFT_CHANGED',

@@ -29,7 +29,7 @@ export const workspaceDestinations: WorkspaceDestination[] = [
     label: 'Reports',
     icon: 'reports',
     href: '/reports',
-    permissions: ['reports.view', 'inventory.cost.view'],
+    permissions: ['reports.view'],
     header: true,
   },
   {
@@ -73,6 +73,33 @@ export const workspaceDestinations: WorkspaceDestination[] = [
     icon: 'inventory',
     href: '/areas/purchases',
     permissions: ['purchases.view'],
+  },
+  {
+    label: 'Transfers',
+    icon: 'branch',
+    href: '/areas/transfers',
+    permissions: ['transfers.view'],
+  },
+  {
+    label: 'Sync',
+    icon: 'settings',
+    href: '/areas/sync',
+    permissions: [],
+    anyPermissions: ['sync.upload', 'sync.pull', 'roles.manage'],
+  },
+  {
+    label: 'Settings',
+    icon: 'settings',
+    href: '/areas/settings',
+    permissions: [],
+    anyPermissions: [
+      'roles.manage',
+      'branches.assign',
+      'products.create',
+      'customers.create',
+      'customers.update',
+      'recipes.view',
+    ],
   },
   { label: 'Roles', icon: 'settings', href: '/areas/roles', permissions: ['roles.view'] },
 ];

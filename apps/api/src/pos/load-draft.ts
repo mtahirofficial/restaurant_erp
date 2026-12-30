@@ -1,4 +1,5 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise';
+import { hasOrderItemModifierIdColumn } from './modifiers.js';
 
 function minor(value: unknown): number {
   const parsed = BigInt(String(value ?? 0));
@@ -29,6 +30,7 @@ export async function loadPosDraft(
   );
   const order = orders[0];
   if (!order) return null;
+  const hasModId = await hasOrderItemModifierIdColumn(pool);
   const [[items], [customers], [deliveries], [modifiers], [printJobs], [effectRows]] =
     await Promise.all([
       pool.query<RowDataPacket[]>(
@@ -49,10 +51,15 @@ export async function loadPosDraft(
         [organizationId, orderId],
       ),
       pool.query<RowDataPacket[]>(
-        `SELECT m.id,m.order_item_id,m.name_snapshot,m.price_delta_minor
-         FROM order_item_modifiers m
-         JOIN order_items i ON i.organization_id=m.organization_id AND i.id=m.order_item_id
-         WHERE m.organization_id=? AND i.order_id=? ORDER BY m.created_at,m.id`,
+        hasModId
+          ? `SELECT m.id,m.order_item_id,m.modifier_id,m.name_snapshot,m.price_delta_minor
+             FROM order_item_modifiers m
+             JOIN order_items i ON i.organization_id=m.organization_id AND i.id=m.order_item_id
+             WHERE m.organization_id=? AND i.order_id=? ORDER BY m.created_at,m.id`
+          : `SELECT m.id,m.order_item_id,m.name_snapshot,m.price_delta_minor
+             FROM order_item_modifiers m
+             JOIN order_items i ON i.organization_id=m.organization_id AND i.id=m.order_item_id
+             WHERE m.organization_id=? AND i.order_id=? ORDER BY m.created_at,m.id`,
         [organizationId, orderId],
       ),
       pool.query<RowDataPacket[]>(
@@ -71,13 +78,14 @@ export async function loadPosDraft(
     delivery = deliveries[0];
   const modifiersByItem = new Map<
     string,
-    Array<{ id: string; name: string; priceDeltaMinor: number }>
+    Array<{ id: string; modifierId?: string | null; name: string; priceDeltaMinor: number }>
   >();
   for (const mod of modifiers) {
     const key = String(mod.order_item_id);
     const list = modifiersByItem.get(key) ?? [];
     list.push({
       id: String(mod.id),
+      ...(hasModId ? { modifierId: mod.modifier_id ? String(mod.modifier_id) : null } : {}),
       name: String(mod.name_snapshot),
       priceDeltaMinor: Number(BigInt(String(mod.price_delta_minor ?? 0))),
     });

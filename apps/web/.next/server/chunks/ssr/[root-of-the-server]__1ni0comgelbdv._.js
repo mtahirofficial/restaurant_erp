@@ -1,0 +1,3 @@
+module.exports=[88959,a=>{"use strict";let b={src:a.i(71279).default,width:32,height:32};a.s(["default",0,b])},42858,a=>{"use strict";var b=a.i(40141);a.n(b)},93695,(a,b,c)=>{b.exports=a.x("next/dist/shared/lib/no-fallback-error.external.js",()=>require("next/dist/shared/lib/no-fallback-error.external.js"))},71279,a=>{a.v("/_next/static/media/favicon.2r0ft0dkcgu05.ico"+(globalThis.NEXT_CLIENT_ASSET_SUFFIX||""))},40141,(a,b,c)=>{let{createClientModuleProxy:d}=a.r(70321);a.n(d("[project]/node_modules/.pnpm/next@16.5.1_@babel+core@7.2_456b60140336cd138ab973de92b4aa92/node_modules/next/dist/client/components/builtin/global-error.js"))},72498,function(a){a.n(a.i(42858))}];
+
+//# sourceMappingURL=%5Broot-of-the-server%5D__1ni0comgelbdv._.js.map

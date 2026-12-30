@@ -632,8 +632,19 @@ fn reduce_return(
             ],
         )
         .map_err(|e| e.to_string())?;
+        let (_, old_wac, _) = super::balance(tx, org, location_id, ing_id)?;
+        let expected_at_wac =
+            super::round_half_up_i128((-delta as i128) * (old_wac as i128), 1_000_000_000_000);
         let exp_wac = if after == 0 {
             Some(0)
+        } else if (-(val_change as i128)) != expected_at_wac {
+            Some(
+                i64::try_from(super::round_half_up_i128(
+                    (val_after as i128) * 1_000_000_000_000,
+                    after as i128,
+                ))
+                .map_err(|_| "Supplier return WAC overflow.")?,
+            )
         } else {
             None
         };

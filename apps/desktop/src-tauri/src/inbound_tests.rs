@@ -1739,3 +1739,1340 @@ fn e2e_bidirectional_sqlite_bridge() {
         panic!("Unknown SYNC_E2E_STEP: {step}");
     }
 }
+
+#[test]
+fn phase10_product_recipe_status_and_branch_saved_project_idempotently() {
+    let dst = new_db(BRANCH_A, DEV_A2, LOC_A, "A2", USER_A);
+    let prod_id = next_uuid();
+    let cat_id = next_uuid();
+    let var_id = next_uuid();
+    let branch_new = next_uuid();
+    let loc_new = next_uuid();
+    let ev_prod = next_uuid();
+    let ev_rec_status = next_uuid();
+    let ev_branch_create = next_uuid();
+    let ev_branch_update = next_uuid();
+    let t1 = "2026-12-26T10:00:00.000Z";
+    let t2 = "2026-12-26T10:05:00.000Z";
+    let t3 = "2026-12-26T10:10:00.000Z";
+
+    let e_prod = json!({
+        "id": ev_prod, "event_type": "product.created", "aggregate_id": prod_id,
+        "sequence_no": 1, "payload_version": 2, "cloud_sequence": 1, "device_id": DEV_A1,
+        "payload": {
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": DEV_A1,
+            "sourceTransactionId": prod_id, "eventId": ev_prod, "idempotencyKey": ev_prod,
+            "occurredAt": t1, "entityType": "product", "entityId": prod_id, "operation": "created",
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventIds": [],
+            "snapshot": {
+                "id": prod_id, "code": "FRIES", "name": "Crispy Fries", "productType": "prepared",
+                "isActive": true,
+                "category": {"id": cat_id, "name": "Sides", "sortOrder": 1, "createdAt": t1, "updatedAt": t1},
+                "variant": {"id": var_id, "code": "FRIES-REG", "name": "Regular", "priceMinor": 25000, "isActive": true},
+                "createdAt": t1, "updatedAt": t1
+            }
+        }
+    });
+    let e_rec = json!({
+        "id": ev_rec_status, "event_type": "recipe.status.updated", "aggregate_id": RECIPE_1,
+        "sequence_no": 2, "payload_version": 2, "cloud_sequence": 2, "device_id": DEV_A1,
+        "payload": {
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": DEV_A1,
+            "sourceTransactionId": RECIPE_1, "eventId": ev_rec_status, "idempotencyKey": ev_rec_status,
+            "occurredAt": t2, "entityType": "recipe", "entityId": RECIPE_1, "operation": "status_updated",
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventIds": [],
+            "snapshot": {"id": RECIPE_1, "status": "inactive", "updatedAt": t2}
+        }
+    });
+    let e_br_create = json!({
+        "id": ev_branch_create, "event_type": "branch.saved", "aggregate_id": branch_new,
+        "sequence_no": 3, "payload_version": 2, "cloud_sequence": 3, "device_id": DEV_A1,
+        "payload": {
+            "contractVersion": 2, "organizationId": ORG, "branchId": branch_new, "deviceId": DEV_A1,
+            "sourceTransactionId": branch_new, "eventId": ev_branch_create, "idempotencyKey": ev_branch_create,
+            "occurredAt": t2, "entityType": "branch", "entityId": branch_new, "operation": "created",
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventIds": [],
+            "snapshot": {
+                "id": branch_new, "code": "B2", "name": "Branch Two", "timezone": "Asia/Karachi",
+                "status": "active", "stockLocationId": loc_new, "createdAt": t2, "updatedAt": t2
+            }
+        }
+    });
+    let e_br_update = json!({
+        "id": ev_branch_update, "event_type": "branch.saved", "aggregate_id": branch_new,
+        "sequence_no": 4, "payload_version": 2, "cloud_sequence": 4, "device_id": DEV_A1,
+        "payload": {
+            "contractVersion": 2, "organizationId": ORG, "branchId": branch_new, "deviceId": DEV_A1,
+            "sourceTransactionId": branch_new, "eventId": ev_branch_update, "idempotencyKey": ev_branch_update,
+            "occurredAt": t3, "entityType": "branch", "entityId": branch_new, "operation": "updated",
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventIds": [],
+            "snapshot": {
+                "id": branch_new, "code": "B2", "name": "Branch Two Updated", "timezone": "Asia/Karachi",
+                "status": "active", "stockLocationId": null, "createdAt": t2, "updatedAt": t3
+            }
+        }
+    });
+
+    // Apply each event twice to confirm idempotency and zero echo.
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 0, &e_prod).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 0, &e_prod).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 1, &e_rec).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 1, &e_rec).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 2, &e_br_create).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 2, &e_br_create).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 3, &e_br_update).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 3, &e_br_update).unwrap();
+
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM products WHERE code='FRIES'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM product_variants WHERE code='FRIES-REG' AND price_minor=25000"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM product_categories WHERE name='Sides'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM recipes WHERE status='inactive'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM branches WHERE name='Branch Two Updated'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM stock_locations WHERE code='B2'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert_eq!(count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state"), 4);
+
+    // Out-of-order / stale recipe status must fail without advancing cursor.
+    let ev_stale = next_uuid();
+    let e_stale = json!({
+        "id": ev_stale, "event_type": "recipe.status.updated", "aggregate_id": RECIPE_1,
+        "sequence_no": 5, "payload_version": 2, "cloud_sequence": 5, "device_id": DEV_A1,
+        "payload": {
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": DEV_A1,
+            "sourceTransactionId": RECIPE_1, "eventId": ev_stale, "idempotencyKey": ev_stale,
+            "occurredAt": t1, "entityType": "recipe", "entityId": RECIPE_1, "operation": "status_updated",
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventIds": [],
+            "snapshot": {"id": RECIPE_1, "status": "active", "updatedAt": t1}
+        }
+    });
+    assert!(apply(&dst, ORG, BRANCH_A, DEV_A2, 4, &e_stale).is_err());
+    assert_eq!(count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state"), 4);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM recipes WHERE status='inactive'"), 1);
+
+    cleanup(dst);
+}
+
+#[test]
+fn web_draft_create_update_remove_visible_in_branch_queries() {
+    let dst = new_db(BRANCH_A, DEV_A2, LOC_A, "A2", USER_A);
+    let web_dev = "e9b77f13-6989-598e-9872-646f89f90031";
+    let order_id = next_uuid();
+    let item1 = next_uuid();
+    let item2 = next_uuid();
+    let ev1 = next_uuid();
+    let ev2 = next_uuid();
+    let ev3 = next_uuid();
+    let t1 = "2026-12-26T17:22:31.774Z";
+    let t2 = "2026-12-26T17:23:00.000Z";
+    let t3 = "2026-12-26T17:24:00.000Z";
+
+    let make_draft_event = |ev_id: &str, seq: i64, op: &str, at: &str, total: i64, addr: Option<&str>, items: Value| {
+        let snapshot = json!({
+            "id": order_id,
+            "orderNumber": "MAIN-WEB-001",
+            "orderType": "delivery",
+            "status": "draft",
+            "customerId": null,
+            "tableId": null,
+            "stockLocationId": null,
+            "subtotalMinor": total,
+            "discountMinor": 0,
+            "taxMinor": 0,
+            "deliveryFeeMinor": 0,
+            "serviceChargeMinor": 0,
+            "totalMinor": total,
+            "customerNameSnapshot": null,
+            "customerPhoneSnapshot": null,
+            "deliveryAddressSnapshot": addr,
+            "items": items
+        });
+        let payload = json!({
+            "contractVersion": 2,
+            "organizationId": ORG,
+            "branchId": BRANCH_A,
+            "deviceId": web_dev,
+            "sourceTransactionId": order_id,
+            "eventId": ev_id,
+            "idempotencyKey": ev_id,
+            "occurredAt": at,
+            "orderId": order_id,
+            "orderNumber": "MAIN-WEB-001",
+            "operation": op,
+            "status": "draft",
+            "actorUserId": USER_A,
+            "auditId": next_uuid(),
+            "dependsOnEventIds": [],
+            "snapshot": snapshot
+        });
+        json!({
+            "id": ev_id,
+            "event_type": "order.draft.saved",
+            "aggregate_id": order_id,
+            "sequence_no": seq,
+            "payload_version": 2,
+            "cloud_sequence": seq,
+            "device_id": web_dev,
+            "payload": payload
+        })
+    };
+    let e_create = make_draft_event(
+        &ev1, 1, "created", t1, 78000, None,
+        json!([{
+            "id": item1, "productVariantId": VAR_1, "skuSnapshot": "BUR-1",
+            "productNameSnapshot": "Burger", "variantNameSnapshot": "Regular",
+            "quantity": 1, "unitPriceMinor": 78000, "lineTotalMinor": 78000,
+            "discountMinor": 0, "taxMinor": 0, "taxRateBasisPoints": 0,
+            "taxRateNameSnapshot": null, "notes": null, "modifiers": []
+        }]),
+    );
+    let e_update_add = make_draft_event(
+        &ev2, 2, "updated", t2, 234000, Some("Main St 5"),
+        json!([
+            {
+                "id": item1, "productVariantId": VAR_1, "skuSnapshot": "BUR-1",
+                "productNameSnapshot": "Burger", "variantNameSnapshot": "Regular",
+                "quantity": 2, "unitPriceMinor": 78000, "lineTotalMinor": 156000,
+                "discountMinor": 0, "taxMinor": 0, "taxRateBasisPoints": 0,
+                "taxRateNameSnapshot": null, "notes": "No onions", "modifiers": []
+            },
+            {
+                "id": item2, "productVariantId": VAR_1, "skuSnapshot": "BUR-1",
+                "productNameSnapshot": "Burger", "variantNameSnapshot": "Combo",
+                "quantity": 1, "unitPriceMinor": 78000, "lineTotalMinor": 78000,
+                "discountMinor": 0, "taxMinor": 0, "taxRateBasisPoints": 0,
+                "taxRateNameSnapshot": null, "notes": "Extra crispy", "modifiers": []
+            }
+        ]),
+    );
+    let e_update_remove = make_draft_event(
+        &ev3, 3, "updated", t3, 156000, Some("Main St 5"),
+        json!([{
+            "id": item1, "productVariantId": VAR_1, "skuSnapshot": "BUR-1",
+            "productNameSnapshot": "Burger", "variantNameSnapshot": "Regular",
+            "quantity": 2, "unitPriceMinor": 78000, "lineTotalMinor": 156000,
+            "discountMinor": 0, "taxMinor": 0, "taxRateBasisPoints": 0,
+            "taxRateNameSnapshot": null, "notes": "No onions", "modifiers": []
+        }]),
+    );
+
+    // Apply create + replay (idempotent).
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 0, &e_create).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 0, &e_create).unwrap();
+    // Exact branch-scoped Desktop queries (repository.ts) must return the Web draft.
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!(
+                "SELECT COUNT(*) FROM orders WHERE organization_id='{ORG}' AND branch_id='{BRANCH_A}' AND status='draft' AND id='{order_id}'"
+            )
+        ),
+        1
+    );
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM stock_movements"), 0);
+
+    // Apply update (qty 2, notes, added item2) + replay.
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 1, &e_update_add).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 1, &e_update_add).unwrap();
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!("SELECT COUNT(*) FROM order_items WHERE order_id='{order_id}'")
+        ),
+        2
+    );
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!("SELECT total_minor FROM orders WHERE id='{order_id}'")
+        ),
+        234000
+    );
+
+    // Apply removal of unprinted item2 + replay.
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 2, &e_update_remove).unwrap();
+    apply(&dst, ORG, BRANCH_A, DEV_A2, 2, &e_update_remove).unwrap();
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!("SELECT COUNT(*) FROM order_items WHERE order_id='{order_id}'")
+        ),
+        1
+    );
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!(
+                "SELECT quantity FROM order_items WHERE order_id='{order_id}' AND id='{item1}' AND notes='No onions'"
+            )
+        ),
+        2
+    );
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!("SELECT COUNT(*) FROM orders WHERE id='{order_id}' AND stock_location_id IS NULL AND delivery_address_snapshot='Main St 5'")
+        ),
+        1
+    );
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM orders"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM stock_movements"), 0);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM sync_outbox"), 0);
+
+    // Other branch must reject the Web draft event.
+    let other_dst = new_db(BRANCH_B, DEV_B1, LOC_B, "B1", USER_B);
+    assert!(apply(&other_dst, ORG, BRANCH_B, DEV_B1, 0, &e_create).is_err());
+
+    cleanup(dst);
+    cleanup(other_dst);
+}
+
+#[test]
+fn older_draft_event_cannot_revert_completed_order() {
+    let dst = new_db(BRANCH_A, DEV_A2, LOC_A, "A2", USER_A);
+    let web_dev = "e9b77f13-6989-598e-9872-646f89f90031";
+    let order_id = next_uuid();
+    let item1 = next_uuid();
+    let ev_stale = next_uuid();
+    let at_completed = "2026-12-27T01:00:00.000Z";
+    let at_older = "2026-12-27T00:55:00.000Z";
+
+    // Seed an already completed order with 1 item qty=2.
+    {
+        let db = Connection::open(&dst).unwrap();
+        db.execute(
+            "INSERT INTO devices(id,organization_id,branch_id,device_code,name,device_type,status,created_at,updated_at)
+             VALUES(?1,?2,?3,'REMOTE-WEB','Web','remote:web','inactive',?4,?4)",
+            params![web_dev, ORG, BRANCH_A, at_completed],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO orders(id,organization_id,branch_id,device_id,order_number,order_type,status,
+             subtotal_minor,tax_minor,total_minor,idempotency_key,finalized_at,created_at,updated_at,
+             created_by,discount_minor,delivery_fee_minor,payment_status,last_actor_user_id,service_charge_minor)
+             VALUES(?1,?2,?3,?4,'MAIN-DONE-01','takeaway','completed',100000,0,100000,?1,?5,?5,?5,?6,0,0,'paid',?6,0)",
+            params![order_id, ORG, BRANCH_A, web_dev, at_completed, USER_A],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO order_items(id,organization_id,order_id,product_variant_id,quantity,unit_price_minor,
+             line_total_minor,created_at,updated_at,product_name_snapshot,variant_name_snapshot,discount_minor,tax_minor,tax_rate_basis_points)
+             VALUES(?1,?2,?3,?4,2,50000,100000,?5,?5,'Burger','Regular',0,0,0)",
+            params![item1, ORG, order_id, VAR_1, at_completed],
+        )
+        .unwrap();
+    }
+
+    let snapshot = json!({
+        "id": order_id,
+        "orderNumber": "MAIN-DONE-01",
+        "orderType": "takeaway",
+        "status": "draft",
+        "customerId": null,
+        "tableId": null,
+        "stockLocationId": null,
+        "subtotalMinor": 50000,
+        "discountMinor": 0,
+        "taxMinor": 0,
+        "deliveryFeeMinor": 0,
+        "serviceChargeMinor": 0,
+        "totalMinor": 50000,
+        "customerNameSnapshot": null,
+        "customerPhoneSnapshot": null,
+        "deliveryAddressSnapshot": null,
+        "items": [{
+            "id": item1, "productVariantId": VAR_1, "skuSnapshot": "BUR-1",
+            "productNameSnapshot": "Burger", "variantNameSnapshot": "Regular",
+            "quantity": 1, "unitPriceMinor": 50000, "lineTotalMinor": 50000,
+            "discountMinor": 0, "taxMinor": 0, "taxRateBasisPoints": 0,
+            "taxRateNameSnapshot": null, "notes": "Stale draft", "modifiers": []
+        }]
+    });
+    let payload = json!({
+        "contractVersion": 2,
+        "organizationId": ORG,
+        "branchId": BRANCH_A,
+        "deviceId": web_dev,
+        "sourceTransactionId": order_id,
+        "eventId": ev_stale,
+        "idempotencyKey": ev_stale,
+        "occurredAt": at_older,
+        "orderId": order_id,
+        "orderNumber": "MAIN-DONE-01",
+        "operation": "updated",
+        "status": "draft",
+        "actorUserId": USER_A,
+        "auditId": next_uuid(),
+        "dependsOnEventIds": [],
+        "snapshot": snapshot
+    });
+    let stale_event = json!({
+        "id": ev_stale,
+        "event_type": "order.draft.saved",
+        "aggregate_id": order_id,
+        "sequence_no": 1,
+        "payload_version": 2,
+        "cloud_sequence": 1,
+        "device_id": web_dev,
+        "payload": payload
+    });
+
+    assert!(apply(&dst, ORG, BRANCH_A, DEV_A2, 0, &stale_event).is_err());
+    assert_eq!(count_i64(&dst, &format!("SELECT COUNT(*) FROM orders WHERE id='{order_id}' AND status='completed' AND payment_status='paid' AND total_minor=100000")), 1);
+    assert_eq!(count_i64(&dst, &format!("SELECT quantity FROM order_items WHERE id='{item1}'")), 2);
+    assert_eq!(count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state"), 0);
+    cleanup(dst);
+}
+
+#[test]
+#[ignore]
+fn web_active_draft_e2e_bridge() {
+    let dir = PathBuf::from(std::env::var("WEB_DRAFT_E2E_DIR").unwrap());
+    let step = std::env::var("WEB_DRAFT_E2E_STEP").unwrap();
+    let dst = dir.join("desktop_a.db");
+    let meta = read_json(&dir.join("meta.json"));
+    let org = meta["org"].as_str().unwrap();
+    let branch_a = meta["branchA"].as_str().unwrap();
+    let dev_a = meta["devA"].as_str().unwrap();
+
+    if step == "init" {
+        let db = Connection::open(&dst).unwrap();
+        let migrations =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../database/sqlite/migrations");
+        let mut files: Vec<_> = fs::read_dir(migrations)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+            .collect();
+        files.sort();
+        for file in files {
+            db.execute_batch(&fs::read_to_string(&file).unwrap())
+                .unwrap();
+        }
+        let at = meta["at"].as_str().unwrap();
+        let user_a = meta["userA"].as_str().unwrap();
+        let loc_a = meta["locA"].as_str().unwrap();
+        let prod = meta["prod"].as_str().unwrap();
+        let var1 = meta["var1"].as_str().unwrap();
+        let var2 = meta["var2"].as_str().unwrap();
+        let unit = meta["unit"].as_str().unwrap();
+        let ing = meta["ing"].as_str().unwrap();
+        db.execute("INSERT INTO organizations(id,name,code,created_at,updated_at) VALUES(?1,'Test','TEST',?2,?2)", params![org, at]).unwrap();
+        db.execute("INSERT INTO branches(id,organization_id,code,name,created_at,updated_at) VALUES(?1,?2,'MAIN','Main',?3,?3)", params![branch_a, org, at]).unwrap();
+        db.execute("INSERT INTO devices(id,organization_id,branch_id,device_code,name,device_type,status,created_at,updated_at) VALUES(?1,?2,?3,'POS-A','POS A','pos','active',?4,?4)", params![dev_a, org, branch_a, at]).unwrap();
+        db.execute("INSERT INTO stock_locations(id,organization_id,branch_id,code,name,location_type,status,created_at,updated_at) VALUES(?1,?2,?3,'LOC-A','Loc A','branch','active',?4,?4)", params![loc_a, org, branch_a, at]).unwrap();
+        db.execute("INSERT INTO users(id,organization_id,email,display_name,status,created_at,updated_at) VALUES(?1,?2,'a@test.local','User A','active',?3,?3)", params![user_a, org, at]).unwrap();
+        db.execute("INSERT INTO units(id,organization_id,code,name,dimension,created_at,updated_at) VALUES(?1,?2,'pcs','Pieces','count',?3,?3)", params![unit, org, at]).unwrap();
+        db.execute("INSERT INTO ingredients(id,organization_id,code,name,base_unit_id,is_active,created_at,updated_at) VALUES(?1,?2,'BUN','Bun',?3,1,?4,?4)", params![ing, org, unit, at]).unwrap();
+        db.execute("INSERT INTO products(id,organization_id,code,name,product_type,is_active,created_at,updated_at) VALUES(?1,?2,'BUR','Burger','prepared',1,?3,?3)", params![prod, org, at]).unwrap();
+        db.execute("INSERT INTO product_variants(id,organization_id,product_id,code,name,price_minor,is_active,created_at,updated_at) VALUES(?1,?2,?3,'BUR-1','Regular',50000,1,?4,?4)", params![var1, org, prod, at]).unwrap();
+        db.execute("INSERT INTO product_variants(id,organization_id,product_id,code,name,price_minor,is_active,created_at,updated_at) VALUES(?1,?2,?3,'BUR-2','Large',75000,1,?4,?4)", params![var2, org, prod, at]).unwrap();
+        db.execute("INSERT INTO provisioning_state(organization_id,branch_id,device_id,snapshot_version,schema_version,install_status,created_at,updated_at) VALUES(?1,?2,?3,'v1',25,'installed',?4,?4)", params![org, branch_a, dev_a, at]).unwrap();
+        db.execute("INSERT INTO sync_download_state(organization_id,branch_id,device_id,cloud_cursor,created_at,updated_at) VALUES(?1,?2,?3,0,?4,?4)", params![org, branch_a, dev_a, at]).unwrap();
+    } else if step == "apply" {
+        let events_val = read_json(&dir.join("events.json"));
+        let events = events_val.as_array().unwrap();
+        let mut cursor = count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state");
+        for e in events {
+            let seq = e["cloud_sequence"]
+                .as_i64()
+                .or_else(|| e["cloud_sequence"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap();
+            apply(&dst, org, branch_a, dev_a, cursor, e)
+                .unwrap_or_else(|err| panic!("apply failed on {} ({seq}): {err}", e["event_type"]));
+            apply(&dst, org, branch_a, dev_a, cursor, e).unwrap();
+            cursor = seq;
+        }
+    } else if step == "init_completion_e2e" {
+        let db = Connection::open(&dst).unwrap();
+        let migrations =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../database/sqlite/migrations");
+        let mut files: Vec<_> = fs::read_dir(migrations)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+            .collect();
+        files.sort();
+        for file in files {
+            db.execute_batch(&fs::read_to_string(&file).unwrap())
+                .unwrap();
+        }
+        let at = meta["at"].as_str().unwrap();
+        let web_user = meta["webUser"].as_str().unwrap();
+        let dev_user = meta["devUser"].as_str().unwrap();
+        let loc_a = meta["locA"].as_str().unwrap();
+        let prod = meta["prod"].as_str().unwrap();
+        let var1 = meta["var1"].as_str().unwrap();
+        let unit = meta["unit"].as_str().unwrap();
+        let ing = meta["ing"].as_str().unwrap();
+        let recipe1 = meta["recipe1"].as_str().unwrap();
+        db.execute("INSERT INTO organizations(id,name,code,created_at,updated_at) VALUES(?1,'Test','TEST',?2,?2)", params![org, at]).unwrap();
+        db.execute("INSERT INTO branches(id,organization_id,code,name,created_at,updated_at) VALUES(?1,?2,'MAIN','Main',?3,?3)", params![branch_a, org, at]).unwrap();
+        db.execute("INSERT INTO devices(id,organization_id,branch_id,device_code,name,device_type,status,created_at,updated_at) VALUES(?1,?2,?3,'POS-A','POS A','pos','active',?4,?4)", params![dev_a, org, branch_a, at]).unwrap();
+        db.execute("INSERT INTO stock_locations(id,organization_id,branch_id,code,name,location_type,status,created_at,updated_at) VALUES(?1,?2,?3,'LOC-A','Loc A','branch','active',?4,?4)", params![loc_a, org, branch_a, at]).unwrap();
+        db.execute("INSERT INTO users(id,organization_id,email,display_name,status,created_at,updated_at) VALUES(?1,?2,'ayesha@test.local','Ayesha Khan','active',?3,?3)", params![web_user, org, at]).unwrap();
+        db.execute("INSERT INTO users(id,organization_id,email,display_name,status,created_at,updated_at) VALUES(?1,?2,'bilal@test.local','Bilal Ahmed','active',?3,?3)", params![dev_user, org, at]).unwrap();
+        db.execute("INSERT INTO units(id,organization_id,code,name,dimension,created_at,updated_at) VALUES(?1,?2,'pcs','Pieces','count',?3,?3)", params![unit, org, at]).unwrap();
+        db.execute("INSERT INTO ingredients(id,organization_id,code,name,base_unit_id,is_active,created_at,updated_at) VALUES(?1,?2,'BUN','Bun',?3,1,?4,?4)", params![ing, org, unit, at]).unwrap();
+        db.execute("INSERT INTO inventory_balances(id,organization_id,location_id,ingredient_id,quantity_scaled,updated_at) VALUES(?1,?2,?3,?4,10000000,?5)", params![next_uuid(), org, loc_a, ing, at]).unwrap();
+        db.execute("INSERT INTO inventory_costs(id,organization_id,location_id,ingredient_id,quantity_scaled,average_cost_scaled,inventory_value_minor,updated_at) VALUES(?1,?2,?3,?4,10000000,1000000000,10000,?5)", params![next_uuid(), org, loc_a, ing, at]).unwrap();
+        db.execute("INSERT INTO products(id,organization_id,code,name,product_type,is_active,created_at,updated_at) VALUES(?1,?2,'BUR','Burger','prepared',1,?3,?3)", params![prod, org, at]).unwrap();
+        db.execute("INSERT INTO product_variants(id,organization_id,product_id,code,name,price_minor,is_active,created_at,updated_at) VALUES(?1,?2,?3,'BUR-1','Regular',50000,1,?4,?4)", params![var1, org, prod, at]).unwrap();
+        db.execute("INSERT INTO recipes(id,organization_id,product_variant_id,version,yield_quantity,effective_at,created_at,updated_at,yield_quantity_scaled,status) VALUES(?1,?2,?3,1,'1',?4,?4,?4,1000000,'active')", params![recipe1, org, var1, at]).unwrap();
+        db.execute("INSERT INTO recipe_items(id,organization_id,recipe_id,ingredient_id,quantity_scaled,created_at,updated_at) VALUES(?1,?2,?3,?4,1000000,?5,?5)", params![next_uuid(), org, recipe1, ing, at]).unwrap();
+        db.execute("INSERT INTO provisioning_state(organization_id,branch_id,device_id,snapshot_version,schema_version,install_status,created_at,updated_at) VALUES(?1,?2,?3,'v1',25,'installed',?4,?4)", params![org, branch_a, dev_a, at]).unwrap();
+        db.execute("INSERT INTO sync_download_state(organization_id,branch_id,device_id,cloud_cursor,created_at,updated_at) VALUES(?1,?2,?3,0,?4,?4)", params![org, branch_a, dev_a, at]).unwrap();
+    } else if step == "apply_expect_fail" {
+        let events_val = read_json(&dir.join("events.json"));
+        let e = &events_val.as_array().unwrap()[0];
+        let cursor = count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state");
+        assert!(apply(&dst, org, branch_a, dev_a, cursor, e).is_err());
+        assert_eq!(count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state"), cursor);
+    } else {
+        panic!("unknown step {step}");
+    }
+}
+
+#[test]
+fn def10b_web_origin_events_replay_cleanly_and_match_wac() {
+    let dst = new_db(BRANCH_A, DEV_A1, LOC_A, "DEF10B", USER_A);
+    let db = Connection::open(&dst).unwrap();
+    db.execute(
+        "INSERT INTO suppliers(id,organization_id,code,name,status,created_at,updated_at) VALUES(?1,?2,'SUP1','Mill','active',?3,?3)",
+        params![SUP, ORG, AT],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO stock_locations(id,organization_id,branch_id,code,name,location_type,status,created_at,updated_at) VALUES(?1,?2,NULL,'WH','Warehouse','warehouse','active',?3,?3)",
+        params![LOC_WH, ORG, AT],
+    )
+    .unwrap();
+    drop(db);
+
+    let web_dev = next_uuid();
+    let mut cursor = 0i64;
+    let mut apply_ev = |event_type: &str, agg: &str, payload: Value| {
+        cursor += 1;
+        let eid = payload
+            .get("eventId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(next_uuid);
+        let ev = json!({
+            "id": eid,
+            "event_type": event_type,
+            "aggregate_id": agg,
+            "sequence_no": serde_json::Value::Null,
+            "payload_version": 2,
+            "cloud_sequence": cursor,
+            "device_id": web_dev,
+            "payload": payload,
+        });
+        apply(&dst, ORG, BRANCH_A, DEV_A1, cursor - 1, &ev)
+            .unwrap_or_else(|err| panic!("DEF-10B apply failed for {event_type}: {err}"));
+        // Idempotent duplicate replay must succeed without duplicating records.
+        apply(&dst, ORG, BRANCH_A, DEV_A1, cursor - 1, &ev)
+            .unwrap_or_else(|err| panic!("DEF-10B replay failed for {event_type}: {err}"));
+    };
+
+    // 1. unit_conversion.updated
+    let conv_id = next_uuid();
+    let ev1 = next_uuid();
+    apply_ev(
+        "unit_conversion.updated",
+        &conv_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": conv_id, "eventId": ev1, "idempotencyKey": ev1, "occurredAt": AT,
+            "entityType": "unit_conversion", "entityId": conv_id, "operation": "updated",
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventIds": [],
+            "snapshot": { "conversions": [{ "id": conv_id, "fromUnitId": UNIT_KG, "toUnitId": UNIT_G, "factorScaled": 1_000_000_000 }] }
+        }),
+    );
+
+    // 2. inventory.adjustment (+10 @ 20000 -> val 200000)
+    let adj_id = next_uuid();
+    let adj_mov = next_uuid();
+    apply_ev(
+        "inventory.adjustment",
+        &adj_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": adj_id, "eventId": adj_id, "idempotencyKey": adj_id, "occurredAt": AT,
+            "operationId": adj_id, "operationType": "adjustment", "stockLocationId": LOC_A,
+            "ingredientId": ING_BEEF, "baseUnitId": UNIT_G, "direction": "increase",
+            "quantityBeforeScaled": 0, "requestedQuantityDeltaScaled": 10_000_000, "quantityDeltaScaled": 10_000_000,
+            "quantityAfterScaled": 10_000_000, "quantityScaled": 10_000_000, "unitCostScaled": 20_000_000_000i64,
+            "inventoryValueBeforeMinor": 0, "inventoryValueAfterMinor": 200_000, "inventoryValueChangeMinor": 200_000,
+            "wacBeforeScaled": 0, "wacAfterScaled": 20_000_000_000i64, "movementId": adj_mov,
+            "reason": "Opening", "notes": null, "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventId": null
+        }),
+    );
+
+    // 3. inventory.wastage (-1 @ 20000 -> 9, val 180000)
+    let wst_id = next_uuid();
+    let wst_mov = next_uuid();
+    apply_ev(
+        "inventory.wastage",
+        &wst_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": wst_id, "eventId": wst_id, "idempotencyKey": wst_id, "occurredAt": AT,
+            "operationId": wst_id, "operationType": "wastage", "stockLocationId": LOC_A,
+            "ingredientId": ING_BEEF, "baseUnitId": UNIT_G, "direction": "decrease",
+            "quantityBeforeScaled": 10_000_000, "requestedQuantityDeltaScaled": -1_000_000, "quantityDeltaScaled": -1_000_000,
+            "quantityAfterScaled": 9_000_000, "quantityScaled": 1_000_000, "unitCostScaled": 20_000_000_000i64,
+            "inventoryValueBeforeMinor": 200_000, "inventoryValueAfterMinor": 180_000, "inventoryValueChangeMinor": -20_000,
+            "wacBeforeScaled": 20_000_000_000i64, "wacAfterScaled": 20_000_000_000i64, "movementId": wst_mov,
+            "reason": "Spoilage", "notes": null, "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventId": null
+        }),
+    );
+
+    // 4. inventory_count.finalized (paired with preceding variance adjustment -1 -> 8, val 160000)
+    let cnt_adj_id = next_uuid();
+    let cnt_adj_mov = next_uuid();
+    apply_ev(
+        "inventory.adjustment",
+        &cnt_adj_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": cnt_adj_id, "eventId": cnt_adj_id, "idempotencyKey": cnt_adj_id, "occurredAt": AT,
+            "operationId": cnt_adj_id, "operationType": "adjustment", "stockLocationId": LOC_A,
+            "ingredientId": ING_BEEF, "baseUnitId": UNIT_G, "direction": "decrease",
+            "quantityBeforeScaled": 9_000_000, "requestedQuantityDeltaScaled": -1_000_000, "quantityDeltaScaled": -1_000_000,
+            "quantityAfterScaled": 8_000_000, "quantityScaled": 1_000_000, "unitCostScaled": 20_000_000_000i64,
+            "inventoryValueBeforeMinor": 180_000, "inventoryValueAfterMinor": 160_000, "inventoryValueChangeMinor": -20_000,
+            "wacBeforeScaled": 20_000_000_000i64, "wacAfterScaled": 20_000_000_000i64, "movementId": cnt_adj_mov,
+            "reason": "Stock count CNT-1", "notes": null, "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventId": null
+        }),
+    );
+    let cnt_id = next_uuid();
+    apply_ev(
+        "inventory_count.finalized",
+        &cnt_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": cnt_id, "eventId": cnt_id, "idempotencyKey": cnt_id, "occurredAt": AT,
+            "countId": cnt_id, "countNumber": "CNT-1", "stockLocationId": LOC_A, "status": "finalized",
+            "startedAt": AT, "finalizedAt": AT, "finalizedBy": USER_A, "auditId": next_uuid(), "dependsOnEventId": null,
+            "lines": [{
+                "countLineId": next_uuid(), "ingredientId": ING_BEEF, "baseUnitId": UNIT_G,
+                "systemQuantityScaled": 9_000_000, "countedQuantityScaled": 8_000_000, "varianceScaled": -1_000_000,
+                "movementId": cnt_adj_mov, "movementUnitCostScaled": 20_000_000_000i64,
+                "inventoryValueChangeMinor": -20_000, "quantityAfterScaled": 8_000_000,
+                "wacAfterScaled": 20_000_000_000i64, "inventoryValueAfterMinor": 160_000
+            }],
+            "movementReferences": [{
+                "movementId": cnt_adj_mov, "stockLocationId": LOC_A, "ingredientId": ING_BEEF,
+                "quantityDeltaScaled": -1_000_000, "unitCostScaled": 20_000_000_000i64,
+                "sourceType": "adjustment", "sourceId": cnt_adj_id, "occurredAt": AT
+            }]
+        }),
+    );
+
+    // 5. supplier.saved (updated)
+    let sup_ev = next_uuid();
+    apply_ev(
+        "supplier.saved",
+        SUP,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": SUP, "eventId": sup_ev, "idempotencyKey": sup_ev, "occurredAt": AT2,
+            "supplierId": SUP, "changeType": "updated", "code": "SUP1", "name": "Mill Updated",
+            "status": "active", "category": null, "contactPerson": "Ali", "phone": null, "email": null,
+            "address": null, "taxRegistration": null, "notes": null, "paymentTermsDays": 15,
+            "actorUserId": USER_A, "auditId": next_uuid()
+        }),
+    );
+
+    // 6. purchase_order.created -> purchase_order.approved -> purchase.received (6 @ 25000 = 150000 -> total 14, val 310000, wac 22142857143)
+    let po_id = next_uuid();
+    apply_ev(
+        "purchase_order.created",
+        &po_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": po_id, "eventId": po_id, "idempotencyKey": po_id, "occurredAt": AT,
+            "purchaseOrderId": po_id, "orderNumber": "PO-DEF10B", "supplierId": SUP, "stockLocationId": LOC_A,
+            "expectedAt": null, "notes": null, "status": "draft", "currencyCode": "PKR",
+            "createdBy": USER_A, "auditId": next_uuid(), "dependsOnEventId": null,
+            "lines": [{
+                "id": next_uuid(), "ingredientId": ING_BEEF, "baseUnitId": UNIT_G,
+                "orderedQuantityScaled": 6_000_000, "purchaseQuantityScaled": 6_000_000,
+                "purchaseUnitId": null, "conversionFactorScaled": 1_000_000, "unitCostScaled": 25_000_000_000i64
+            }]
+        }),
+    );
+    let po_app_ev = next_uuid();
+    apply_ev(
+        "purchase_order.approved",
+        &po_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": po_id, "eventId": po_app_ev, "idempotencyKey": po_app_ev, "occurredAt": AT,
+            "purchaseOrderId": po_id, "orderNumber": "PO-DEF10B", "supplierId": SUP, "stockLocationId": LOC_A,
+            "previousStatus": "draft", "status": "approved", "approvedBy": USER_A,
+            "auditId": next_uuid(), "dependsOnEventId": po_id
+        }),
+    );
+    let rec_id = next_uuid();
+    let rec_item_id = next_uuid();
+    let rec_mov_id = next_uuid();
+    let rec_wac = ((310_000i128 * 1_000_000_000_000i128) + 7_000_000i128) / 14_000_000i128;
+    apply_ev(
+        "purchase.received",
+        &rec_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": rec_id, "receiptId": rec_id, "receiptAt": AT,
+            "supplierId": SUP, "purchaseOrderId": po_id, "stockLocationId": LOC_A,
+            "invoiceNumber": "PINV-DEF10B", "currencyCode": "PKR", "discountMinor": 0, "taxMinor": 2_000,
+            "additionalChargesMinor": 0, "totalMinor": 152_000,
+            "lines": [{
+                "id": rec_item_id, "movementId": rec_mov_id, "ingredientId": ING_BEEF,
+                "receivedQuantityScaled": 6_000_000, "baseUnitId": UNIT_G, "purchaseQuantityScaled": 6_000_000,
+                "purchaseUnitId": null, "conversionFactorScaled": 1_000_000,
+                "purchaseUnitPriceMinor": 25_000, "lineDiscountMinor": 0, "netLineMinor": 150_000,
+                "landedCostMinor": 150_000, "unitCostScaled": 25_000_000_000i64,
+                "movementQuantityDeltaScaled": 6_000_000, "movementUnitCostScaled": 25_000_000_000i64
+            }],
+            "inventoryResults": [{
+                "movementId": rec_mov_id, "stockLocationId": LOC_A, "ingredientId": ING_BEEF,
+                "quantityAfterScaled": 14_000_000, "wacAfterScaled": rec_wac as i64,
+                "inventoryValueAfterMinor": 310_000
+            }]
+        }),
+    );
+
+    // 7. supplier_return.finalized at historical purchase cost (2 @ 25000 = 50000 != blended WAC 22142.857143!)
+    // Remaining: 12 units, value 260000 -> exact WAC must recompute to 21666_666_667!
+    let ret_id = next_uuid();
+    let ret_mov_id = next_uuid();
+    let ret_line = json!({
+        "id": next_uuid(), "purchaseInvoiceItemId": rec_item_id, "ingredientId": ING_BEEF,
+        "baseUnitId": UNIT_G, "returnedQuantityScaled": 2_000_000, "purchaseQuantityScaled": 2_000_000,
+        "purchaseUnitId": null, "conversionFactorScaled": 1_000_000,
+        "sourcePurchaseUnitPriceMinor": 25_000, "sourceLineDiscountMinor": 0, "sourceLandedCostMinor": 150_000,
+        "historicalUnitCostScaled": 25_000_000_000i64, "lineCreditMinor": 50_000,
+        "movementId": ret_mov_id, "movementQuantityDeltaScaled": -2_000_000,
+        "movementUnitCostScaled": 25_000_000_000i64,
+        "quantityBeforeScaled": 14_000_000, "quantityAfterScaled": 12_000_000,
+        "inventoryValueBeforeMinor": 310_000, "inventoryValueAfterMinor": 260_000,
+        "inventoryValueChangeMinor": -50_000
+    });
+    apply_ev(
+        "supplier_return.finalized",
+        &ret_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": ret_id, "eventId": ret_id, "idempotencyKey": ret_id, "occurredAt": AT2,
+            "returnId": ret_id, "returnNumber": "RET-DEF10B", "supplierId": SUP, "purchaseInvoiceId": rec_id,
+            "invoiceNumber": "PINV-DEF10B", "purchaseOrderId": po_id, "stockLocationId": LOC_A,
+            "currencyCode": "PKR", "status": "finalized", "reason": "Damaged", "notes": null,
+            "creditMinor": 50_000, "createdBy": USER_A, "auditId": next_uuid(), "dependsOnEventId": rec_id,
+            "lines": [ret_line]
+        }),
+    );
+    let expected_post_return_wac =
+        (((260_000i128 * 1_000_000_000_000i128) + 6_000_000i128) / 12_000_000i128) as i64;
+    assert_eq!(
+        count_i64(
+            &dst,
+            &format!("SELECT average_cost_scaled FROM inventory_costs WHERE location_id='{LOC_A}'")
+        ),
+        expected_post_return_wac
+    );
+
+    // 8. supplier_payment.created (50000 against remaining 102000)
+    let pay_id = next_uuid();
+    apply_ev(
+        "supplier_payment.created",
+        &pay_id,
+        json!({
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": pay_id, "eventId": pay_id, "idempotencyKey": pay_id, "occurredAt": AT2,
+            "paymentId": pay_id, "supplierId": SUP, "purchaseInvoiceId": rec_id, "amountMinor": 50_000,
+            "currencyCode": "PKR", "method": "bank_transfer", "paidAt": AT2, "reference": "TXN-1",
+            "notes": null, "allocations": [{ "purchaseInvoiceId": rec_id, "amountMinor": 50_000 }],
+            "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventId": rec_id
+        }),
+    );
+
+    // 9. Warehouse adjustment MUST fail on branch SQLite DB without advancing cursor
+    let wh_adj_id = next_uuid();
+    let bad_wh = json!({
+        "id": wh_adj_id, "event_type": "inventory.adjustment", "aggregate_id": wh_adj_id,
+        "sequence_no": serde_json::Value::Null, "payload_version": 2, "cloud_sequence": cursor + 1,
+        "device_id": web_dev,
+        "payload": {
+            "contractVersion": 2, "organizationId": ORG, "branchId": BRANCH_A, "deviceId": web_dev,
+            "sourceTransactionId": wh_adj_id, "eventId": wh_adj_id, "idempotencyKey": wh_adj_id, "occurredAt": AT2,
+            "operationId": wh_adj_id, "operationType": "adjustment", "stockLocationId": LOC_WH,
+            "ingredientId": ING_BEEF, "baseUnitId": UNIT_G, "direction": "increase",
+            "quantityBeforeScaled": 0, "requestedQuantityDeltaScaled": 1_000_000, "quantityDeltaScaled": 1_000_000,
+            "quantityAfterScaled": 1_000_000, "quantityScaled": 1_000_000, "unitCostScaled": 10_000_000_000i64,
+            "inventoryValueBeforeMinor": 0, "inventoryValueAfterMinor": 10_000, "inventoryValueChangeMinor": 10_000,
+            "wacBeforeScaled": 0, "wacAfterScaled": 10_000_000_000i64, "movementId": next_uuid(),
+            "reason": "WH", "notes": null, "actorUserId": USER_A, "auditId": next_uuid(), "dependsOnEventId": null
+        }
+    });
+    assert!(apply(&dst, ORG, BRANCH_A, DEV_A1, cursor, &bad_wh).is_err());
+    assert_eq!(count_i64(&dst, "SELECT cloud_cursor FROM sync_download_state"), cursor);
+
+    // 10. Verify zero outbox echo and exact final balances/counts
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM sync_outbox"), 0);
+    assert_eq!(
+        count_i64(&dst, "SELECT quantity_scaled FROM inventory_balances"),
+        12_000_000
+    );
+    assert_eq!(
+        count_i64(&dst, "SELECT inventory_value_minor FROM inventory_costs"),
+        260_000
+    );
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM unit_conversions"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM stock_wastage"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM inventory_counts WHERE status='finalized'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM purchase_orders WHERE status='received'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM supplier_returns WHERE status='finalized'"), 1);
+    assert_eq!(count_i64(&dst, "SELECT COUNT(*) FROM supplier_payments"), 1);
+    cleanup(dst);
+}
+
+#[test]
+#[ignore]
+fn def11c_provisioned_sync_driver() {
+    let dir = PathBuf::from(
+        std::env::var("DEF11C_SYNC_DIR").expect("DEF11C_SYNC_DIR must be set for ignored test"),
+    );
+    let stage = std::env::var("DEF11C_STAGE").expect("DEF11C_STAGE must be set");
+    let cfg: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("config.json")).expect("read config.json"),
+    )
+    .unwrap();
+    let org = cfg["orgId"].as_str().unwrap();
+    let branch_a = cfg["branchAId"].as_str().unwrap();
+    let branch_b = cfg["branchBId"].as_str().unwrap();
+    let dev_a1 = cfg["deviceA1Id"].as_str().unwrap();
+    let dev_a2 = cfg["deviceA2Id"].as_str().unwrap();
+    let dev_b1 = cfg["deviceB1Id"].as_str().unwrap();
+    let user_a = cfg["userAId"].as_str().unwrap();
+    let loc_a = cfg["locAId"].as_str().unwrap();
+    let var_burger = cfg["variantBurgerId"].as_str().unwrap();
+    let table_a = cfg["tableAId"].as_str().unwrap();
+    let ing_beef = cfg["ingBeefId"].as_str().unwrap();
+    let ing_bun = cfg["ingBunId"].as_str().unwrap();
+
+    let init_empty = |path: &Path| {
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let migrations =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../database/sqlite/migrations");
+        let mut files: Vec<_> = fs::read_dir(migrations)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+            .collect();
+        files.sort();
+        for file in files {
+            db.execute_batch(&fs::read_to_string(file).unwrap())
+                .unwrap();
+        }
+    };
+
+    let db_a = dir.join("desktop_a.db");
+    let db_b = dir.join("desktop_b.db");
+    let db_c = dir.join("desktop_c.db");
+
+    if stage == "provision_and_act" {
+        for (path, snap_file, br, dev) in [
+            (&db_a, "snapshot_a.json", branch_a, dev_a1),
+            (&db_b, "snapshot_b.json", branch_a, dev_a2),
+            (&db_c, "snapshot_c.json", branch_b, dev_b1),
+        ] {
+            init_empty(path);
+            let snap: Value =
+                serde_json::from_str(&fs::read_to_string(dir.join(snap_file)).unwrap()).unwrap();
+            let result =
+                crate::provisioning::install_files(path, &snap, org, br, dev, "fresh").unwrap();
+            assert_eq!(result, "installed", "provisioning failed for {snap_file}");
+        }
+
+        // Disconnect Desktop A: perform real offline POS writes through SQLite triggers.
+        let conn = Connection::open(&db_a).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let at1 = "2026-12-29T12:00:00.000Z";
+        let at2 = "2026-12-29T12:01:00.000Z";
+        let at3 = "2026-12-29T12:02:00.000Z";
+        let at4 = "2026-12-29T12:03:00.000Z";
+
+        // 1. Create offline customer
+        let cust_id = next_uuid();
+        conn.execute(
+            "INSERT INTO pos_customer_write_requests(id,payload_json,created_at) VALUES(?1,?2,?3)",
+            params![
+                next_uuid(),
+                json!({
+                    "operation": "create",
+                    "customerId": cust_id,
+                    "organizationId": org,
+                    "deviceId": dev_a1,
+                    "userId": user_a,
+                    "code": "DEF11C-C1",
+                    "name": "Offline Walkin Customer",
+                    "phone": "03001112233",
+                    "email": "walkin@def11c.test",
+                    "outboxId": next_uuid()
+                })
+                .to_string(),
+                at1
+            ],
+        )
+        .unwrap();
+
+        // 2. Order 1: draft -> finalize (2 burgers = 2 buns + 400g beef) -> complete
+        let ord1 = next_uuid();
+        let item1 = next_uuid();
+        conn.execute(
+            "INSERT INTO order_draft_write_requests(id,payload_json,created_at) VALUES(?1,?2,?3)",
+            params![
+                next_uuid(),
+                json!({
+                    "orderId": ord1,
+                    "organizationId": org,
+                    "branchId": branch_a,
+                    "deviceId": dev_a1,
+                    "userId": user_a,
+                    "operation": "created",
+                    "orderNumber": "BRA-OFF-001",
+                    "idempotencyKey": next_uuid(),
+                    "orderType": "dine_in",
+                    "tableId": table_a,
+                    "customerId": cust_id,
+                    "customerName": "Offline Walkin Customer",
+                    "customerPhone": "03001112233",
+                    "deliveryAddress": null,
+                    "deliveryRecipient": null,
+                    "deliveryFeeMinor": 0,
+                    "discountMinor": 0,
+                    "subtotalMinor": 100_000,
+                    "taxMinor": 0,
+                    "totalMinor": 100_000,
+                    "stockLocationId": loc_a,
+                    "outboxId": next_uuid(),
+                    "deliveryId": next_uuid(),
+                    "items": [{
+                        "id": item1,
+                        "variantId": var_burger,
+                        "quantity": 2,
+                        "unitPriceMinor": 50_000,
+                        "lineTotalMinor": 100_000,
+                        "productName": "Classic Burger",
+                        "variantName": "Regular",
+                        "notes": "No onion",
+                        "discountMinor": 0,
+                        "taxMinor": 0,
+                        "taxRateName": null,
+                        "taxRateBasisPoints": 0,
+                        "modifiers": []
+                    }]
+                })
+                .to_string(),
+                at1
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO order_checkout_requests(id,organization_id,order_id,user_id,payments_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                next_uuid(),
+                org,
+                ord1,
+                user_a,
+                json!([{
+                    "id": next_uuid(),
+                    "method": "cash",
+                    "amountMinor": 100_000,
+                    "tenderedMinor": 120_000
+                }])
+                .to_string(),
+                at2
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE orders SET status='completed',last_actor_user_id=?1,updated_at=?2 WHERE id=?3 AND status='finalized'",
+            params![user_a, at3, ord1],
+        )
+        .unwrap();
+
+        // 3. Order 2: draft -> finalize (1 burger) -> complete -> VOID WITH REASON (tests SQLite 028!)
+        let ord2 = next_uuid();
+        let item2 = next_uuid();
+        conn.execute(
+            "INSERT INTO order_draft_write_requests(id,payload_json,created_at) VALUES(?1,?2,?3)",
+            params![
+                next_uuid(),
+                json!({
+                    "orderId": ord2,
+                    "organizationId": org,
+                    "branchId": branch_a,
+                    "deviceId": dev_a1,
+                    "userId": user_a,
+                    "operation": "created",
+                    "orderNumber": "BRA-OFF-002",
+                    "idempotencyKey": next_uuid(),
+                    "orderType": "takeaway",
+                    "tableId": null,
+                    "customerId": null,
+                    "customerName": null,
+                    "customerPhone": null,
+                    "deliveryAddress": null,
+                    "deliveryRecipient": null,
+                    "deliveryFeeMinor": 0,
+                    "discountMinor": 0,
+                    "subtotalMinor": 50_000,
+                    "taxMinor": 0,
+                    "totalMinor": 50_000,
+                    "stockLocationId": loc_a,
+                    "outboxId": next_uuid(),
+                    "deliveryId": next_uuid(),
+                    "items": [{
+                        "id": item2,
+                        "variantId": var_burger,
+                        "quantity": 1,
+                        "unitPriceMinor": 50_000,
+                        "lineTotalMinor": 50_000,
+                        "productName": "Classic Burger",
+                        "variantName": "Regular",
+                        "notes": null,
+                        "discountMinor": 0,
+                        "taxMinor": 0,
+                        "taxRateName": null,
+                        "taxRateBasisPoints": 0,
+                        "modifiers": []
+                    }]
+                })
+                .to_string(),
+                at1
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO order_checkout_requests(id,organization_id,order_id,user_id,payments_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                next_uuid(),
+                org,
+                ord2,
+                user_a,
+                json!([{
+                    "id": next_uuid(),
+                    "method": "cash",
+                    "amountMinor": 50_000,
+                    "tenderedMinor": 50_000
+                }])
+                .to_string(),
+                at2
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE orders SET status='completed',last_actor_user_id=?1,updated_at=?2 WHERE id=?3 AND status='finalized'",
+            params![user_a, at3, ord2],
+        )
+        .unwrap();
+        let pay2: (String, i64, String) = conn
+            .query_row(
+                "SELECT id,amount_minor,method FROM order_payments WHERE order_id=?1 AND status='paid'",
+                params![ord2],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at) VALUES(?1,?2,?3,'order.voided','order',?4,'Customer changed mind offline',?5,?5,?5)",
+            params![next_uuid(), org, user_a, ord2, at4],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO order_void_requests(id,organization_id,order_id,user_id,refunds_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                next_uuid(),
+                org,
+                ord2,
+                user_a,
+                json!([{
+                    "id": next_uuid(),
+                    "paymentId": pay2.0,
+                    "amountMinor": pay2.1,
+                    "method": pay2.2
+                }])
+                .to_string(),
+                at4
+            ],
+        )
+        .unwrap();
+
+        // 4. Double-void MUST be rejected atomically!
+        let dup_void = conn.execute(
+            "INSERT INTO order_void_requests(id,organization_id,order_id,user_id,refunds_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                next_uuid(),
+                org,
+                ord2,
+                user_a,
+                json!([{
+                    "id": next_uuid(),
+                    "paymentId": pay2.0,
+                    "amountMinor": pay2.1,
+                    "method": pay2.2
+                }])
+                .to_string(),
+                at4
+            ],
+        );
+        assert!(dup_void.is_err(), "double void must be rejected");
+
+        // 5. Insufficient stock checkout (100 burgers > 10 buns) MUST fail atomically!
+        let ord3 = next_uuid();
+        conn.execute(
+            "INSERT INTO order_draft_write_requests(id,payload_json,created_at) VALUES(?1,?2,?3)",
+            params![
+                next_uuid(),
+                json!({
+                    "orderId": ord3,
+                    "organizationId": org,
+                    "branchId": branch_a,
+                    "deviceId": dev_a1,
+                    "userId": user_a,
+                    "operation": "created",
+                    "orderNumber": "BRA-OFF-SHORT",
+                    "idempotencyKey": next_uuid(),
+                    "orderType": "takeaway",
+                    "tableId": null,
+                    "customerId": null,
+                    "customerName": null,
+                    "customerPhone": null,
+                    "deliveryAddress": null,
+                    "deliveryRecipient": null,
+                    "deliveryFeeMinor": 0,
+                    "discountMinor": 0,
+                    "subtotalMinor": 5_000_000,
+                    "taxMinor": 0,
+                    "totalMinor": 5_000_000,
+                    "stockLocationId": loc_a,
+                    "outboxId": next_uuid(),
+                    "deliveryId": next_uuid(),
+                    "items": [{
+                        "id": next_uuid(),
+                        "variantId": var_burger,
+                        "quantity": 100,
+                        "unitPriceMinor": 50_000,
+                        "lineTotalMinor": 5_000_000,
+                        "productName": "Classic Burger",
+                        "variantName": "Regular",
+                        "notes": null,
+                        "discountMinor": 0,
+                        "taxMinor": 0,
+                        "taxRateName": null,
+                        "taxRateBasisPoints": 0,
+                        "modifiers": []
+                    }]
+                })
+                .to_string(),
+                at4
+            ],
+        )
+        .unwrap();
+        let oversell = conn.execute(
+            "INSERT INTO order_checkout_requests(id,organization_id,order_id,user_id,payments_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                next_uuid(),
+                org,
+                ord3,
+                user_a,
+                json!([{
+                    "id": next_uuid(),
+                    "method": "cash",
+                    "amountMinor": 5_000_000,
+                    "tenderedMinor": 5_000_000
+                }])
+                .to_string(),
+                at4
+            ],
+        );
+        assert!(oversell.is_err(), "oversell must be rejected with zero negative stock");
+        drop(conn);
+
+        // Export outbox events (excluding the failed ord3 checkout — only committed events exist!)
+        let stmt = Connection::open(&db_a).unwrap();
+        let outbox_events: Vec<Value> = {
+            let mut q = stmt
+                .prepare(
+                    "SELECT id,idempotency_key,sequence_no,event_type,aggregate_type,aggregate_id,payload_version,occurred_at,payload
+                     FROM sync_outbox ORDER BY sequence_no",
+                )
+                .unwrap();
+            q.query_map([], |r| {
+                let p: String = r.get(8)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "idempotencyKey": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    "sequence": r.get::<_, i64>(2)?,
+                    "eventType": r.get::<_, String>(3)?,
+                    "aggregateType": r.get::<_, String>(4)?,
+                    "aggregateId": r.get::<_, String>(5)?,
+                    "payloadVersion": r.get::<_, i64>(6)?,
+                    "occurredAt": r.get::<_, String>(7)?,
+                    "payload": serde_json::from_str::<Value>(&p).unwrap()
+                }))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        let order2_status: String = stmt
+            .query_row("SELECT status FROM orders WHERE id=?1", params![ord2], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let state = json!({
+            "customerId": cust_id,
+            "order1Id": ord1,
+            "order2Id": ord2,
+            "orderShortId": ord3,
+            "outboxCount": outbox_events.len(),
+            "events": outbox_events,
+            "stockBeefQty": count_i64(&db_a, &format!("SELECT quantity_scaled FROM inventory_balances WHERE location_id='{loc_a}' AND ingredient_id='{ing_beef}'")),
+            "stockBeefVal": count_i64(&db_a, &format!("SELECT inventory_value_minor FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_beef}'")),
+            "stockBeefWac": count_i64(&db_a, &format!("SELECT average_cost_scaled FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_beef}'")),
+            "stockBunQty": count_i64(&db_a, &format!("SELECT quantity_scaled FROM inventory_balances WHERE location_id='{loc_a}' AND ingredient_id='{ing_bun}'")),
+            "stockBunVal": count_i64(&db_a, &format!("SELECT inventory_value_minor FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_bun}'")),
+            "stockBunWac": count_i64(&db_a, &format!("SELECT average_cost_scaled FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_bun}'")),
+            "negativeBalances": count_i64(&db_a, "SELECT COUNT(*) FROM inventory_balances WHERE quantity_scaled<0"),
+            "order2Status": order2_status,
+            "movementsCount": count_i64(&db_a, "SELECT COUNT(*) FROM stock_movements"),
+        });
+        fs::write(
+            dir.join("outbox_a.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let _ = stmt.close();
+        return;
+    }
+
+    if stage == "replay_and_verify" {
+        let events_b: Vec<Value> = serde_json::from_str(
+            &fs::read_to_string(dir.join("events_b.json")).unwrap(),
+        )
+        .unwrap();
+        let events_c: Vec<Value> = serde_json::from_str(
+            &fs::read_to_string(dir.join("events_c.json")).unwrap(),
+        )
+        .unwrap();
+
+        let parse_seq = |ev: &Value| -> i64 {
+            ev["cloud_sequence"]
+                .as_i64()
+                .or_else(|| ev["cloud_sequence"].as_str().and_then(|s| s.parse().ok()))
+                .expect("cloud_sequence must be an integer or numeric string")
+        };
+        let mut cursor_b = count_i64(&db_b, "SELECT cloud_cursor FROM sync_download_state");
+        let mut applied_b = 0usize;
+        let mut first_order_event: Option<Value> = None;
+        for ev in &events_b {
+            if first_order_event.is_none()
+                && ev["event_type"].as_str() == Some("order.finalized")
+            {
+                first_order_event = Some(ev.clone());
+            }
+            apply(&db_b, org, branch_a, dev_a2, cursor_b, ev)
+                .unwrap_or_else(|e| panic!("Desktop B apply failed for {}: {e}", ev["event_type"]));
+            cursor_b = parse_seq(ev);
+            applied_b += 1;
+        }
+        // Duplicate delivery (idempotent Ok), tampered payload (Err), & stale cursor (Err) on Desktop B!
+        let movements_before_dup = count_i64(&db_b, "SELECT COUNT(*) FROM stock_movements");
+        let dup_idempotent = if let Some(first_ev) = events_b.first() {
+            let ok_dup = apply(&db_b, org, branch_a, dev_a2, cursor_b, first_ev).is_ok();
+            let mut tampered = first_ev.clone();
+            tampered["cloud_sequence"] = json!(cursor_b + 1);
+            let err_tampered = apply(&db_b, org, branch_a, dev_a2, cursor_b, &tampered).is_err();
+            let mut fresh_stale = first_ev.clone();
+            fresh_stale["id"] = json!(next_uuid());
+            fresh_stale["cloud_sequence"] = json!(cursor_b + 1);
+            let err_stale = apply(&db_b, org, branch_a, dev_a2, 0, &fresh_stale).is_err();
+            ok_dup && err_tampered && err_stale
+        } else {
+            false
+        };
+        assert!(dup_idempotent, "duplicate/tampered/stale cursor guard failed");
+        assert_eq!(
+            count_i64(&db_b, "SELECT cloud_cursor FROM sync_download_state"),
+            cursor_b
+        );
+        assert_eq!(
+            count_i64(&db_b, "SELECT COUNT(*) FROM stock_movements"),
+            movements_before_dup
+        );
+        let dup_rejected = dup_idempotent;
+
+        // Cross-branch rejection on Desktop C (Branch B must NOT accept Branch A's order.finalized!)
+        let mut cursor_c = count_i64(&db_c, "SELECT cloud_cursor FROM sync_download_state");
+        let cross_branch_rejected = if let Some(order_ev) = first_order_event.as_ref() {
+            apply(&db_c, org, branch_b, dev_b1, cursor_c, order_ev).is_err()
+        } else {
+            false
+        };
+        assert!(cross_branch_rejected, "cross-branch order event must be rejected");
+        assert_eq!(
+            count_i64(&db_c, "SELECT cloud_cursor FROM sync_download_state"),
+            cursor_c
+        );
+
+        // Apply authorized org-wide events to Desktop C
+        let mut applied_c = 0usize;
+        for ev in &events_c {
+            apply(&db_c, org, branch_b, dev_b1, cursor_c, ev)
+                .unwrap_or_else(|e| panic!("Desktop C apply failed for {}: {e}", ev["event_type"]));
+            cursor_c = parse_seq(ev);
+            applied_c += 1;
+        }
+
+        let summary = json!({
+            "appliedB": applied_b,
+            "appliedC": applied_c,
+            "cursorB": cursor_b,
+            "cursorC": cursor_c,
+            "duplicateAndStaleRejected": dup_rejected,
+            "crossBranchOrderRejected": cross_branch_rejected,
+            "bOutboxEcho": count_i64(&db_b, "SELECT COUNT(*) FROM sync_outbox"),
+            "cOutboxEcho": count_i64(&db_c, "SELECT COUNT(*) FROM sync_outbox"),
+            "bOrders": count_i64(&db_b, "SELECT COUNT(*) FROM orders"),
+            "bOrdersCompleted": count_i64(&db_b, "SELECT COUNT(*) FROM orders WHERE status='completed'"),
+            "bOrdersVoided": count_i64(&db_b, "SELECT COUNT(*) FROM orders WHERE status='voided'"),
+            "bRefunds": count_i64(&db_b, "SELECT COUNT(*) FROM order_refunds"),
+            "bInvoices": count_i64(&db_b, "SELECT COUNT(*) FROM customer_invoices"),
+            "bCustomers": count_i64(&db_b, "SELECT COUNT(*) FROM customers"),
+            "bStockBeefQty": count_i64(&db_b, &format!("SELECT quantity_scaled FROM inventory_balances WHERE location_id='{loc_a}' AND ingredient_id='{ing_beef}'")),
+            "bStockBeefVal": count_i64(&db_b, &format!("SELECT inventory_value_minor FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_beef}'")),
+            "bStockBeefWac": count_i64(&db_b, &format!("SELECT average_cost_scaled FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_beef}'")),
+            "bStockBunQty": count_i64(&db_b, &format!("SELECT quantity_scaled FROM inventory_balances WHERE location_id='{loc_a}' AND ingredient_id='{ing_bun}'")),
+            "bStockBunVal": count_i64(&db_b, &format!("SELECT inventory_value_minor FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_bun}'")),
+            "bStockBunWac": count_i64(&db_b, &format!("SELECT average_cost_scaled FROM inventory_costs WHERE location_id='{loc_a}' AND ingredient_id='{ing_bun}'")),
+            "bNegativeBalances": count_i64(&db_b, "SELECT COUNT(*) FROM inventory_balances WHERE quantity_scaled<0"),
+            "bMovementsCount": count_i64(&db_b, "SELECT COUNT(*) FROM stock_movements"),
+            "cOrders": count_i64(&db_c, "SELECT COUNT(*) FROM orders"),
+            "cCustomers": count_i64(&db_c, "SELECT COUNT(*) FROM customers"),
+        });
+        fs::write(
+            dir.join("verify_result.json"),
+            serde_json::to_string_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        return;
+    }
+
+    panic!("Unknown DEF11C_STAGE={stage}");
+}

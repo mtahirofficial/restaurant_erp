@@ -66,23 +66,27 @@ export function OrdersPage({
   grant,
   token,
   tables,
+  refreshKey = 0,
   onOpen,
 }: {
   grant: OfflineGrant;
   token: string | null;
   tables: PosTable[];
+  refreshKey?: number;
   onOpen: (order: PosOrderSummary) => void;
 }) {
   const [filter, setFilter] = React.useState<'all' | 'draft' | 'paid'>('all');
   const [search, setSearch] = React.useState('');
   const [query, setQuery] = React.useState('');
   const [page, setPage] = React.useState(1);
+  const [syncVersion, setSyncVersion] = React.useState(0);
   const [result, setResult] = React.useState<{ orders: PosOrderSummary[]; total: number }>({
     orders: [],
     total: 0,
   });
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState('');
+  const hasLoadedRef = React.useRef(false);
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
       setQuery(search.trim());
@@ -91,12 +95,20 @@ export function OrdersPage({
     return () => window.clearTimeout(timer);
   }, [search]);
   React.useEffect(() => {
+    const onSyncApplied = () => setSyncVersion((current) => current + 1);
+    window.addEventListener('desktop-sync-applied', onSyncApplied);
+    return () => window.removeEventListener('desktop-sync-applied', onSyncApplied);
+  }, []);
+  React.useEffect(() => {
     let live = true;
-    setLoading(true);
+    if (!hasLoadedRef.current) setLoading(true);
     setError('');
     void loadOrderList(grant, token, filter, query, page)
       .then((data) => {
-        if (live) setResult(data);
+        if (live) {
+          setResult(data);
+          hasLoadedRef.current = true;
+        }
       })
       .catch((e) => {
         if (live) setError(errorText(e));
@@ -107,7 +119,7 @@ export function OrdersPage({
     return () => {
       live = false;
     };
-  }, [grant, token, filter, query, page]);
+  }, [grant, token, filter, query, page, refreshKey, syncVersion]);
   return (
     <PageFrame title="Orders">
       <div className="management-toolbar">
@@ -163,7 +175,15 @@ export function OrdersPage({
                     {order.order_number} · {new Date(order.updated_at).toLocaleString()}
                   </small>
                 </span>
-                <span className="order-state">{order.status === 'draft' ? 'Draft' : 'Paid'}</span>
+                <span className="order-state">
+                  {order.status === 'draft'
+                    ? 'Draft'
+                    : order.status === 'completed'
+                      ? 'Completed'
+                      : order.status === 'voided'
+                        ? 'Voided'
+                        : 'Paid'}
+                </span>
                 <strong>{displayAmount(order.total_minor)}</strong>
               </button>
             );

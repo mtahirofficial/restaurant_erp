@@ -5,6 +5,11 @@ import path from 'node:path';
 import type { Database } from 'sql.js';
 import { sqliteAll, sqliteGet, sqliteRun, sqliteTransaction } from './sqlite.js';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import {
+  adaptMysqlMigrationStatements,
+  ensureStrictSqlMode,
+  queryMysqlEngine,
+} from './mysql-engine.js';
 import { mysqlCreatedObject, splitMysqlStatements, type MysqlCreatedObject } from './mysql-sql.js';
 
 export interface MigrationRecord {
@@ -45,6 +50,8 @@ export async function mysqlStatus(pool: Pool, directory: string): Promise<Migrat
 }
 
 export async function migrateMysql(pool: Pool, directory: string): Promise<void> {
+  const { engine, version } = await queryMysqlEngine(pool);
+  console.info(`[migrate] engine=${engine} version=${version}`);
   await pool.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
     version VARCHAR(32) PRIMARY KEY, name VARCHAR(255) NOT NULL,
     checksum CHAR(64) NOT NULL, applied_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
@@ -62,17 +69,18 @@ export async function migrateMysql(pool: Pool, directory: string): Promise<void>
   const applied = await mysqlStatus(pool, directory);
   const completed = new Set(applied.map((entry) => entry.version));
   for (const file of await migrationFiles(directory)) {
-    const version = file.split('_')[0]!;
-    if (completed.has(version)) continue;
+    const versionPrefix = file.split('_')[0]!;
+    if (completed.has(versionPrefix)) continue;
     const sql = await readFile(path.join(directory, file), 'utf8');
-    const statements = splitMysqlStatements(sql);
+    const canonicalChecksum = checksum(sql);
+    const rawStatements = splitMysqlStatements(sql);
     const [attempts] = await pool.query<RowDataPacket[]>(
       'SELECT checksum,status,last_error FROM schema_migration_attempts WHERE version=?',
-      [version],
+      [versionPrefix],
     );
     if (attempts[0]) {
       const attempt = attempts[0];
-      if (String(attempt.checksum) !== checksum(sql))
+      if (String(attempt.checksum) !== canonicalChecksum)
         throw new Error(
           `Failed MySQL migration ${file} differs from its recorded attempt; manual review required`,
         );
@@ -81,37 +89,42 @@ export async function migrateMysql(pool: Pool, directory: string): Promise<void>
           'automatic retry is blocked. Inspect the schema and repair forward before clearing the attempt record.',
       );
     }
-    const preexisting = await findPreexistingMysqlObjects(pool, statements);
+    const preexisting = await findPreexistingMysqlObjects(pool, rawStatements);
     if (preexisting.length) {
       throw new Error(
         `MySQL migration ${file} is not recorded but already-created objects exist ` +
           `(${preexisting.join(', ')}); automatic replay is blocked for partial-migration safety.`,
       );
     }
+    // Fail closed before recording a running attempt if an allowlisted adapter detects drift.
+    const { statements } = adaptMysqlMigrationStatements(file, rawStatements, engine, version);
     const connection: PoolConnection = await pool.getConnection();
     let statementIndex = 0;
     try {
+      await ensureStrictSqlMode(connection, engine);
       // MySQL DDL auto-commits. A durable attempt marker prevents an unsafe rerun
       // if any statement fails or the process is interrupted before history commit.
       await connection.query(
         "INSERT INTO schema_migration_attempts(version,name,checksum,status) VALUES(?,?,?,'running')",
-        [version, file, checksum(sql)],
+        [versionPrefix, file, canonicalChecksum],
       );
       for (const statement of statements) {
         statementIndex += 1;
         await connection.query(statement);
       }
       await connection.query('INSERT INTO schema_migrations(version,name,checksum) VALUES(?,?,?)', [
-        version,
+        versionPrefix,
         file,
-        checksum(sql),
+        canonicalChecksum,
       ]);
-      await connection.query('DELETE FROM schema_migration_attempts WHERE version=?', [version]);
+      await connection.query('DELETE FROM schema_migration_attempts WHERE version=?', [
+        versionPrefix,
+      ]);
     } catch (error) {
       try {
         await connection.query(
           "UPDATE schema_migration_attempts SET status='failed',statement_index=?,last_error=? WHERE version=?",
-          [statementIndex || null, String(error).slice(0, 4000), version],
+          [statementIndex || null, String(error).slice(0, 4000), versionPrefix],
         );
       } catch {
         // A durable 'running' marker is also a safe stop condition after a connection failure.

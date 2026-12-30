@@ -189,15 +189,52 @@ export function ProfitReportView({
                   ? 'All authorized branches'
                   : report.branches.find((b) => b.id === range.branch)?.name}
               </p>
+              {report.totals.costCompleteness !== 'complete' && (
+                <p className="report-error" role="status">
+                  Cost data is {report.totals.costCompleteness}: {report.totals.uncostedItems}{' '}
+                  item(s) ({money(report.totals.uncostedSalesMinor)} net product sales) are missing
+                  recipe cost snapshots. Verified total profit is unavailable; partial figures cover
+                  costed items and delivery fees only.
+                </p>
+              )}
               <div className="report-stats">
                 {[
                   ['Orders', String(report.totals.orders)],
                   ['Units sold', report.totals.quantity],
-                  ['Net sales', money(report.totals.salesMinor)],
-                  ['Cost of goods', money(report.totals.costMinor)],
-                  ['Gross profit', money(report.totals.profitMinor)],
+                  ['Product sales (net)', money(report.totals.netProductSalesMinor)],
+                  ['Delivery fees', money(report.totals.deliveryFeesMinor)],
+                  ['Total revenue (ex-tax)', money(report.totals.salesMinor)],
+                  [
+                    report.totals.costCompleteness === 'complete'
+                      ? 'Cost of goods'
+                      : 'Known cost (partial)',
+                    money(
+                      report.totals.costCompleteness === 'complete'
+                        ? report.totals.costMinor
+                        : report.totals.knownCostMinor,
+                    ),
+                  ],
+                  [
+                    report.totals.costCompleteness === 'complete'
+                      ? 'Gross profit'
+                      : 'Partial profit (excl. uncosted)',
+                    money(
+                      report.totals.costCompleteness === 'complete'
+                        ? report.totals.profitMinor
+                        : report.totals.partialProfitMinor,
+                    ),
+                  ],
                   ['Recorded expenses', money(report.totals.recordedExpensesMinor)],
-                  ['After expenses (estimate)', money(report.totals.estimatedAfterExpensesMinor)],
+                  [
+                    report.totals.costCompleteness === 'complete'
+                      ? 'After expenses (estimate)'
+                      : 'Partial after expenses',
+                    money(
+                      report.totals.costCompleteness === 'complete'
+                        ? report.totals.estimatedAfterExpensesMinor
+                        : report.totals.partialAfterExpensesMinor,
+                    ),
+                  ],
                 ].map(([label, value]) => (
                   <div className="report-stat" key={label}>
                     <span>{label}</span>
@@ -232,8 +269,16 @@ export function ProfitReportView({
                         <td>{money(p.averageSaleMinor)}</td>
                         <td>{money(p.averageCostMinor)}</td>
                         <td>{money(p.salesMinor)}</td>
-                        <td>{money(p.costMinor)}</td>
-                        <td>{money(p.profitMinor)}</td>
+                        <td>
+                          {p.costCompleteness === 'complete'
+                            ? money(p.costMinor)
+                            : `${money(p.knownCostMinor)} (${p.uncostedItems} uncosted)`}
+                        </td>
+                        <td>
+                          {p.costCompleteness === 'complete'
+                            ? money(p.profitMinor)
+                            : money(p.costedGrossProfitMinor)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -247,7 +292,9 @@ export function ProfitReportView({
                     <tr>
                       <th>Branch</th>
                       <th>Orders</th>
-                      <th>Net sales</th>
+                      <th>Product sales</th>
+                      <th>Delivery fees</th>
+                      <th>Total revenue</th>
                       <th>Cost</th>
                       <th>Gross profit</th>
                       <th>Expenses</th>
@@ -259,11 +306,25 @@ export function ProfitReportView({
                       <tr key={b.branchId}>
                         <td>{b.branchName}</td>
                         <td>{b.orders}</td>
+                        <td>{money(b.netProductSalesMinor)}</td>
+                        <td>{money(b.deliveryFeesMinor)}</td>
                         <td>{money(b.salesMinor)}</td>
-                        <td>{money(b.costMinor)}</td>
-                        <td>{money(b.profitMinor)}</td>
+                        <td>
+                          {b.costCompleteness === 'complete'
+                            ? money(b.costMinor)
+                            : `${money(b.knownCostMinor)} (${b.uncostedItems} uncosted)`}
+                        </td>
+                        <td>
+                          {b.costCompleteness === 'complete'
+                            ? money(b.profitMinor)
+                            : money(b.partialProfitMinor)}
+                        </td>
                         <td>{money(b.recordedExpensesMinor)}</td>
-                        <td>{money(b.estimatedAfterExpensesMinor)}</td>
+                        <td>
+                          {b.costCompleteness === 'complete'
+                            ? money(b.estimatedAfterExpensesMinor)
+                            : money(b.partialAfterExpensesMinor)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -276,7 +337,9 @@ export function ProfitReportView({
                     <tr>
                       <th>Day</th>
                       <th>Orders</th>
-                      <th>Net sales</th>
+                      <th>Product sales</th>
+                      <th>Delivery fees</th>
+                      <th>Total revenue</th>
                       <th>Cost</th>
                       <th>Gross profit</th>
                     </tr>
@@ -286,9 +349,19 @@ export function ProfitReportView({
                       <tr key={day.day}>
                         <td>{day.day}</td>
                         <td>{day.orders}</td>
+                        <td>{money(day.netProductSalesMinor)}</td>
+                        <td>{money(day.deliveryFeesMinor)}</td>
                         <td>{money(day.salesMinor)}</td>
-                        <td>{money(day.costMinor)}</td>
-                        <td>{money(day.profitMinor)}</td>
+                        <td>
+                          {day.costCompleteness === 'complete'
+                            ? money(day.costMinor)
+                            : `${money(day.knownCostMinor)} (${day.uncostedItems} uncosted)`}
+                        </td>
+                        <td>
+                          {day.costCompleteness === 'complete'
+                            ? money(day.profitMinor)
+                            : money(day.partialProfitMinor)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -296,10 +369,12 @@ export function ProfitReportView({
               </div>
               {!report.dailyTotals.length && <p>No sales recorded in this period.</p>}
               <p className="report-note">
-                Cloud finalized sales only. Sales exclude tax and delivery. Unit prices are period
-                averages; sale price includes discounts. Costs use recorded checkout ingredient
-                snapshots. Missing costs are shown as unavailable. After-expense figures use
-                recorded expenses and are estimates.
+                Cloud finalized sales only. Total revenue includes delivery fees (counted once per
+                delivery order) and excludes tax. Product rows exclude delivery fees. Unit prices
+                are period averages; sale price includes discounts. Costs use recorded checkout
+                ingredient snapshots. When any item lacks a cost snapshot, verified total profit is
+                unavailable and partial figures cover costed items and delivery fees only.
+                After-expense figures use recorded expenses and are estimates.
               </p>
             </div>
           )

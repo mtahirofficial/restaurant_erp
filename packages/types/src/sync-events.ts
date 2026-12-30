@@ -36,6 +36,9 @@ export const SYNC_EVENT_TYPES = [
   'printing.invoice.submitted',
   'printing.invoice.failed',
   'printing.invoice.cancelled',
+  'product.created',
+  'recipe.status.updated',
+  'branch.saved',
 ] as const;
 
 export type SyncEventType = (typeof SYNC_EVENT_TYPES)[number];
@@ -640,8 +643,100 @@ export interface TransferReceiptPayloadV2 extends SyncPayloadScope {
   }>;
 }
 
+export interface ProductCreatedPayloadV2 {
+  contractVersion: 2;
+  organizationId: string;
+  branchId: string;
+  deviceId: string;
+  sourceTransactionId: string;
+  eventId: string;
+  idempotencyKey: string;
+  occurredAt: string;
+  entityType: 'product';
+  entityId: string;
+  operation: 'created';
+  actorUserId: string;
+  auditId: string;
+  dependsOnEventIds: string[];
+  snapshot: {
+    id: string;
+    code: string;
+    name: string;
+    productType: string;
+    isActive: boolean;
+    category: {
+      id: string;
+      name: string;
+      sortOrder: number;
+      createdAt: string;
+      updatedAt: string;
+    } | null;
+    variant: {
+      id: string;
+      code: string;
+      name: string;
+      priceMinor: MinorCurrencyInteger;
+      isActive: boolean;
+    };
+    createdAt: string;
+    updatedAt: string;
+  };
+}
+
+export interface RecipeStatusUpdatedPayloadV2 {
+  contractVersion: 2;
+  organizationId: string;
+  branchId: string;
+  deviceId: string;
+  sourceTransactionId: string;
+  eventId: string;
+  idempotencyKey: string;
+  occurredAt: string;
+  entityType: 'recipe';
+  entityId: string;
+  operation: 'status_updated';
+  actorUserId: string;
+  auditId: string;
+  dependsOnEventIds: string[];
+  snapshot: {
+    id: string;
+    status: 'active' | 'inactive';
+    updatedAt: string;
+  };
+}
+
+export interface BranchSavedPayloadV2 {
+  contractVersion: 2;
+  organizationId: string;
+  branchId: string;
+  deviceId: string;
+  sourceTransactionId: string;
+  eventId: string;
+  idempotencyKey: string;
+  occurredAt: string;
+  entityType: 'branch';
+  entityId: string;
+  operation: 'created' | 'updated';
+  actorUserId: string;
+  auditId: string;
+  dependsOnEventIds: string[];
+  snapshot: {
+    id: string;
+    code: string;
+    name: string;
+    timezone: string;
+    status: 'active' | 'inactive';
+    stockLocationId: string | null;
+    createdAt: string;
+    updatedAt: string;
+  };
+}
+
 export type MaterializationReadyPayloadV2 =
   | MasterDataChangePayloadV2
+  | ProductCreatedPayloadV2
+  | RecipeStatusUpdatedPayloadV2
+  | BranchSavedPayloadV2
   | DraftOrderSavedPayloadV2
   | OrderCompletedPayloadV2
   | SaleFinalizedPayloadV2

@@ -5,10 +5,9 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { NavigationIcon } from '../../../../packages/ui/src/NavigationIcon';
 import { buildLoginUrl, currentReturnPath } from '../auth-redirect';
-import { csrfToken, tryRefreshSession } from '../workspace-data';
+import { fetchCurrentSession } from '../workspace-data';
 import { visibleDestinations } from '../workspace-navigation';
 
-const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 type User = {
   name: string;
   email: string;
@@ -21,23 +20,29 @@ export default function DashboardPage() {
   const [user, setUser] = useState<User | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
-    void (async () => {
-      const hadSession = Boolean(csrfToken());
-      let response = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
-      if (response.status === 401 && hadSession) {
-        const refreshed = await tryRefreshSession();
-        if (refreshed) {
-          response = await fetch(`${api}/api/auth/me`, { credentials: 'include' });
-        }
-      }
-      if (!response.ok) {
-        router.replace(buildLoginUrl(currentReturnPath(), hadSession ? 'expired' : 'required'));
+    let live = true;
+    const load = async (force = false) => {
+      const session = await fetchCurrentSession({ force });
+      if (!live) return;
+      if (session.status !== 'authenticated') {
+        router.replace(buildLoginUrl(currentReturnPath(), session.reason));
         return;
       }
-      const data = await response.json();
-      setUser(data.user);
+      setUser(session.user as User);
+      setError('');
       window.dispatchEvent(new Event('workspace-session-ready'));
-    })().catch(() => setError('Could not reach the API.'));
+    };
+    void load(false).catch(() => {
+      if (live) setError('Could not reach the API.');
+    });
+    const onSynced = () => {
+      void load(true).catch(() => undefined);
+    };
+    window.addEventListener('workspace-sync-updated', onSynced);
+    return () => {
+      live = false;
+      window.removeEventListener('workspace-sync-updated', onSynced);
+    };
   }, [router]);
   if (error)
     return (

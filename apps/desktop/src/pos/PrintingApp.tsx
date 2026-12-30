@@ -88,7 +88,7 @@ export function PrintingApp({
     let target: ReturnType<typeof openPrintWindow> | null = null;
     setBusy(true);
     try {
-      target = openPrintWindow();
+      target = openPrintWindow(width);
       await submitPrintDocument(
         target,
         buildKitchenTicketHtml({
@@ -107,6 +107,7 @@ export function PrintingApp({
           paperWidthMm: width,
         }),
         'Kitchen-Printer-Test',
+        width,
       );
       setNotice('Test sent to the system print dialog. Physical output is unconfirmed.');
     } catch (cause) {

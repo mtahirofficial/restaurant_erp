@@ -10,13 +10,12 @@ import {
   type ReportLine,
 } from './profit.js';
 
+import { backofficeReportsRouter } from './backoffice-reports.js';
+
 export const reportsRouter = Router();
-reportsRouter.use(
-  authenticate,
-  requirePermission('reports.view'),
-  requirePermission('inventory.cost.view'),
-);
-reportsRouter.get('/profit', async (req, res, next) => {
+reportsRouter.use(authenticate, requirePermission('reports.view'));
+reportsRouter.use(backofficeReportsRouter);
+reportsRouter.get('/profit', requirePermission('inventory.cost.view'), async (req, res, next) => {
   const auth = req.auth!;
   const from = String(req.query.from ?? ''),
     to = String(req.query.to ?? '');
@@ -76,8 +75,10 @@ reportsRouter.get('/profit', async (req, res, next) => {
     const placeholders = ids.map(() => '?').join(',');
     // One row per historical ingredient snapshot. Limit prevents unbounded report requests.
     const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT o.id order_id,o.branch_id,o.finalized_at,oi.id item_id,oi.product_variant_id,oi.product_name_snapshot,
-       oi.variant_name_snapshot,oi.sku_snapshot,oi.quantity,oi.unit_price_minor,oi.line_total_minor,oi.tax_minor,
+      `SELECT o.id order_id,o.branch_id,o.order_type,o.delivery_fee_minor,o.finalized_at,
+       oi.id item_id,oi.product_variant_id,oi.product_name_snapshot,
+       oi.variant_name_snapshot,oi.sku_snapshot,oi.quantity,oi.unit_price_minor,
+       oi.line_discount_minor,oi.line_total_minor,oi.tax_minor,
        s.id snapshot_id,s.quantity ingredient_quantity,s.unit_cost_paisa
        FROM orders o JOIN order_items oi ON oi.organization_id=o.organization_id AND oi.order_id=o.id
        LEFT JOIN order_item_recipe_snapshots s ON s.organization_id=oi.organization_id AND s.order_item_id=oi.id
@@ -101,6 +102,8 @@ reportsRouter.get('/profit', async (req, res, next) => {
         line = {
           id,
           orderId: String(row.order_id),
+          orderType: String(row.order_type) as 'dine_in' | 'takeaway' | 'delivery',
+          orderDeliveryFeeMinor: BigInt(String(row.delivery_fee_minor ?? 0)),
           branchId: String(row.branch_id),
           day: `${parts.year}-${parts.month}-${parts.day}`,
           variantId: String(row.product_variant_id),
@@ -109,6 +112,7 @@ reportsRouter.get('/profit', async (req, res, next) => {
           sku: row.sku_snapshot ? String(row.sku_snapshot) : null,
           quantity,
           unitPrice: BigInt(String(row.unit_price_minor)),
+          discount: BigInt(String(row.line_discount_minor ?? 0)),
           total: BigInt(String(row.line_total_minor)),
           tax: BigInt(String(row.tax_minor)),
           cost: null,

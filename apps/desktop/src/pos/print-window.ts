@@ -4,7 +4,7 @@ export interface PrintTarget {
   close: () => void;
 }
 
-export function openPrintWindow(): PrintTarget {
+export function openPrintWindow(paperWidthMm: 58 | 80 = 80): PrintTarget {
   const frame = document.createElement('iframe');
   frame.title = 'POS print document';
   frame.setAttribute('aria-hidden', 'true');
@@ -12,7 +12,7 @@ export function openPrintWindow(): PrintTarget {
     position: 'fixed',
     left: '-10000px',
     top: '0',
-    width: '80mm',
+    width: `${paperWidthMm}mm`,
     height: '100vh',
     border: '0',
     opacity: '0',
@@ -30,8 +30,10 @@ export async function submitPrintDocument(
   target: PrintTarget,
   html: string,
   suggestedFilename = 'Restaurant POS print',
+  paperWidthMm?: 58 | 80,
 ) {
   const frame = target.frame;
+  if (paperWidthMm) frame.style.width = `${paperWidthMm}mm`;
   const printWindow = frame.contentWindow;
   const printDocument = frame.contentDocument;
   if (!printWindow || !printDocument) throw new Error('The print document is unavailable.');

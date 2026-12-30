@@ -111,20 +111,36 @@ function sanitizePrintItemSnapshot(
   };
 }
 
+export function resolveDisplayRestaurantName(
+  item: Record<string, unknown>,
+  context: {
+    organizationId: string;
+    branchId: string;
+    orderId: string;
+    contextLabel?: string;
+  },
+  warn: (message: string, detail: Record<string, string>) => void = console.warn,
+): string {
+  const configured = typeof item.restaurant_name === 'string' ? item.restaurant_name.trim() : '';
+  if (configured) return configured;
+  warn(
+    `${context.contextLabel ?? 'Web kitchen print'} restaurant name is missing; using fallback.`,
+    {
+      organizationId: context.organizationId,
+      branchId: context.branchId,
+      orderId: context.orderId,
+    },
+  );
+  const branchName = typeof item.branch_name === 'string' ? item.branch_name.trim() : '';
+  return branchName || 'Unnamed Restaurant';
+}
+
 export function resolveKitchenRestaurantName(
   item: Record<string, unknown>,
   context: { organizationId: string; branchId: string; orderId: string },
   warn: (message: string, detail: Record<string, string>) => void = console.warn,
 ): string {
-  const configured = typeof item.restaurant_name === 'string' ? item.restaurant_name.trim() : '';
-  if (configured) return configured;
-  warn('Web kitchen print restaurant name is missing; using fallback.', {
-    organizationId: context.organizationId,
-    branchId: context.branchId,
-    orderId: context.orderId,
-  });
-  const branchName = typeof item.branch_name === 'string' ? item.branch_name.trim() : '';
-  return branchName || 'Unnamed Restaurant';
+  return resolveDisplayRestaurantName(item, context, warn);
 }
 
 export function mapWebKitchenPrintError(error: unknown): {

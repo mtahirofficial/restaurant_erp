@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   WorkspaceRequestError,
+  clearSessionCache,
+  csrfToken,
+  fetchCurrentSession,
   formatMinor,
   parseMinorUnits,
+  setCsrfToken,
   workspaceRequest,
 } from '../app/workspace-data.ts';
 
@@ -102,6 +106,66 @@ test('workspaceRequest refreshes once on 401 when CSRF token exists and never lo
     );
     assert.equal(failedRefreshCalls.length, 2);
   } finally {
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('cross-origin CSRF token from /api/auth/me and /api/auth/refresh works when document.cookie is empty', async () => {
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.document = { cookie: '' };
+    clearSessionCache(true);
+    assert.equal(csrfToken(), '');
+
+    const seenHeaders = [];
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/me')) {
+        return new Response(JSON.stringify({ user: { id: 'u1' }, csrfToken: 'csrf-from-me' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      seenHeaders.push({ target, csrf: init?.headers?.['x-csrf-token'] ?? '' });
+      if (target.endsWith('/api/auth/refresh')) {
+        return new Response(JSON.stringify({ session: { csrfToken: 'csrf-rotated' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+
+    const session = await fetchCurrentSession({ force: true });
+    assert.equal(session.status, 'authenticated');
+    assert.equal(csrfToken(), 'csrf-from-me');
+
+    await workspaceRequest('management/workspace/catalog', 'POST', { name: 'Item' });
+    assert.equal(seenHeaders[0].csrf, 'csrf-from-me');
+
+    setCsrfToken('csrf-before-refresh');
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      seenHeaders.push({ target, csrf: init?.headers?.['x-csrf-token'] ?? '' });
+      if (target.endsWith('/api/auth/refresh')) {
+        return new Response(JSON.stringify({ session: { csrfToken: 'csrf-rotated' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (seenHeaders.filter((h) => h.target.endsWith('/api/items')).length === 1) {
+        return new Response('{}', { status: 401 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const res = await workspaceRequest('items', 'POST', { a: 1 });
+    assert.deepEqual(res, { ok: true });
+    assert.equal(csrfToken(), 'csrf-rotated');
+    assert.equal(seenHeaders.at(-1).csrf, 'csrf-rotated');
+  } finally {
+    clearSessionCache(true);
     globalThis.document = originalDocument;
     globalThis.fetch = originalFetch;
   }

@@ -2,8 +2,9 @@
 
 import { useState, type FormEvent } from 'react';
 import Link from 'next/link';
+import { resolveApiBaseUrl } from '../api-base';
 import { AuthBrand } from '../auth-brand';
-const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+const api = resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
 export default function ResetPasswordPage() {
   const [message, setMessage] = useState('');
   async function submit(event: FormEvent<HTMLFormElement>) {

@@ -7,6 +7,7 @@ import {
   buildWebCheckoutRequest,
   getWebCheckoutGuidance,
   isKitchenPrintOrderReady,
+  type ModifierGroupCatalog,
 } from './web-checkout';
 import {
   buildCustomerInvoiceHtml,
@@ -35,6 +36,7 @@ type Product = {
   productName: string;
   priceMinor: string;
   available: boolean | null;
+  modifierGroups?: ModifierGroupCatalog[];
 };
 type Table = { id: string; code: string; capacity: number; occupied: boolean };
 type Customer = { id: string; name: string; phone: string | null; email: string | null };
@@ -48,7 +50,12 @@ type Draft = {
   total_minor: string;
   updated_at: string;
 };
-type LineModifier = { id: string; name: string; priceDeltaMinor: number };
+type LineModifier = {
+  id: string;
+  modifierId?: string | null;
+  name: string;
+  priceDeltaMinor: number;
+};
 type Line = {
   id: string;
   variantId: string;
@@ -69,6 +76,14 @@ export type PosCatalog = {
   products: Product[];
   tables: Table[];
   taxRates: TaxRate[];
+  discountPresets?: Array<{
+    id: string;
+    code: string;
+    name: string;
+    discountType: 'fixed' | 'percent';
+    value: string;
+    maxDiscountMinor: string | null;
+  }>;
   branches: Array<{ id: string; name: string }>;
   branchId: string;
   currency: string;
@@ -136,6 +151,12 @@ export function PosWorkspace({
   const [customerSearch, setCustomerSearch] = React.useState('');
   const [matches, setMatches] = React.useState<Customer[]>([]);
   const [customerForm, setCustomerForm] = React.useState(false);
+  const [modifierPicker, setModifierPicker] = React.useState<{
+    product: Product;
+    lineId: string | null;
+    selectedIds: string[];
+    error: string;
+  } | null>(null);
   const [customerName, setCustomerName] = React.useState('');
   const [customerPhone, setCustomerPhone] = React.useState('');
   const [deliveryRecipient, setDeliveryRecipient] = React.useState('');
@@ -174,6 +195,7 @@ export function PosWorkspace({
     Array<{ id: string; method: PosPaymentInput['method']; amount: string; tendered: string }>
   >([]);
   const [lastInvoice, setLastInvoice] = React.useState<{
+    id?: string;
     snapshot: unknown;
     number: string;
   } | null>(null);
@@ -186,6 +208,14 @@ export function PosWorkspace({
   const skipSaveSignature = React.useRef<string | null>(null);
   const checkoutAttempt = React.useRef<Record<string, unknown> | null>(null);
   const paymentInFlight = React.useRef(false);
+  const paidViewRef = React.useRef(false);
+  paidViewRef.current = paidView;
+  const openDraftRef = React.useRef<
+    (
+      id: string,
+      loaded?: Awaited<ReturnType<typeof workspaceRequest>>,
+    ) => Promise<boolean | undefined>
+  >(async () => false);
   const attemptStorageKey =
     'restaurant:web-checkout:' + catalog.checkoutActorId + ':' + catalog.branchId;
   const searchRef = React.useRef<HTMLInputElement>(null);
@@ -257,7 +287,9 @@ export function PosWorkspace({
       live = false;
     };
   }, [catalog.branchId, catalog.permissions]);
-  const hasModifiers = lines.some((line) => (line.modifiers?.length ?? 0) > 0);
+  const hasLegacyModifiers = lines.some((line) =>
+    (line.modifiers ?? []).some((mod) => !mod.modifierId),
+  );
   const tax = catalog.taxRates.find((rate) => rate.id === taxId);
   const discountMinor = amount(discount);
   const deliveryMinor = orderType === 'delivery' ? amount(deliveryFee) : 0n;
@@ -304,7 +336,7 @@ export function PosWorkspace({
     ),
     supportedTax: taxId !== '__saved__' && (!taxId || Boolean(tax)),
     validTotal: Boolean(totals && totals.totalMinor > 0n),
-    hasModifiers,
+    hasLegacyModifiers,
   });
   const kitchenSignature =
     !viewOnly && taxId !== '__saved__' && totals && validKitchenOrderDetails
@@ -349,6 +381,7 @@ export function PosWorkspace({
       if (event.key === 'Escape' && !busy && !paymentPending) {
         setPaymentOpen(false);
         setCustomerForm(false);
+        setModifierPicker(null);
       }
     };
     window.addEventListener('keydown', handler);
@@ -452,6 +485,32 @@ export function PosWorkspace({
     setNotice('');
   }
   function addProduct(product: Product) {
+    const groups = product.modifierGroups ?? [];
+    if (groups.length > 0) {
+      const existing = lines.find((line) => line.variantId === product.id);
+      if (existing && printedItemIds.includes(existing.id)) {
+        changed();
+        setLines((old) =>
+          old.map((line) =>
+            line.id === existing.id
+              ? { ...line, quantity: Math.min(999, line.quantity + 1) }
+              : line,
+          ),
+        );
+        return;
+      }
+      setModifierPicker({
+        product,
+        lineId: existing?.id ?? null,
+        selectedIds: existing
+          ? (existing.modifiers ?? [])
+              .map((mod) => mod.modifierId)
+              .filter((id): id is string => Boolean(id))
+          : [],
+        error: '',
+      });
+      return;
+    }
     changed();
     setLines((old) => {
       const existing = old.find((line) => line.variantId === product.id);
@@ -463,6 +522,109 @@ export function PosWorkspace({
           )
         : [...old, { id: newId(), variantId: product.id, quantity: 1, notes: '', product }];
     });
+  }
+  function openLineModifiers(line: Line) {
+    const product = catalog.products.find((p) => p.id === line.variantId) ?? line.product;
+    if (!(product.modifierGroups?.length ?? 0)) return;
+    if (printedItemIds.includes(line.id)) {
+      setError('Modifiers on an already printed item cannot be changed.');
+      return;
+    }
+    setModifierPicker({
+      product,
+      lineId: line.id,
+      selectedIds: (line.modifiers ?? [])
+        .map((mod) => mod.modifierId)
+        .filter((id): id is string => Boolean(id)),
+      error: '',
+    });
+  }
+  function togglePickerModifier(group: ModifierGroupCatalog, modifierId: string) {
+    setModifierPicker((current) => {
+      if (!current) return current;
+      const groupIds = new Set(group.modifiers.map((m) => m.id));
+      const already = current.selectedIds.includes(modifierId);
+      let next: string[];
+      if (group.maxSelect === 1) {
+        next = already
+          ? current.selectedIds.filter((id) => id !== modifierId)
+          : [...current.selectedIds.filter((id) => !groupIds.has(id)), modifierId];
+      } else if (already) {
+        next = current.selectedIds.filter((id) => id !== modifierId);
+      } else {
+        const currentInGroup = current.selectedIds.filter((id) => groupIds.has(id)).length;
+        if (group.maxSelect !== null && currentInGroup >= group.maxSelect) {
+          return {
+            ...current,
+            error: `Select at most ${group.maxSelect} option(s) for ${group.name}.`,
+          };
+        }
+        next = [...current.selectedIds, modifierId];
+      }
+      return { ...current, selectedIds: next, error: '' };
+    });
+  }
+  function confirmModifiers(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!modifierPicker) return;
+    const { product, lineId, selectedIds } = modifierPicker;
+    const groups = product.modifierGroups ?? [];
+    for (const group of groups) {
+      const groupIds = new Set(group.modifiers.map((m) => m.id));
+      const count = selectedIds.filter((id) => groupIds.has(id)).length;
+      const requiredMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
+      if (count < requiredMin) {
+        setModifierPicker({
+          ...modifierPicker,
+          error: `Select at least ${requiredMin} option(s) for ${group.name}.`,
+        });
+        return;
+      }
+      if (group.maxSelect !== null && count > group.maxSelect) {
+        setModifierPicker({
+          ...modifierPicker,
+          error: `Select at most ${group.maxSelect} option(s) for ${group.name}.`,
+        });
+        return;
+      }
+    }
+    const existingLine = lineId ? lines.find((line) => line.id === lineId) : undefined;
+    const existingModsByCatalogId = new Map(
+      (existingLine?.modifiers ?? [])
+        .filter((mod) => mod.modifierId)
+        .map((mod) => [mod.modifierId!, mod]),
+    );
+    const chosen: LineModifier[] = [];
+    for (const group of groups) {
+      for (const option of group.modifiers) {
+        if (selectedIds.includes(option.id)) {
+          const prior = existingModsByCatalogId.get(option.id);
+          chosen.push({
+            id: prior?.id ?? newId(),
+            modifierId: option.id,
+            name: option.name,
+            priceDeltaMinor: option.priceDeltaMinor,
+          });
+        }
+      }
+    }
+    changed();
+    setLines((old) =>
+      existingLine
+        ? old.map((line) => (line.id === existingLine.id ? { ...line, modifiers: chosen } : line))
+        : [
+            ...old,
+            {
+              id: newId(),
+              variantId: product.id,
+              quantity: 1,
+              notes: '',
+              product,
+              modifiers: chosen,
+            },
+          ],
+    );
+    setModifierPicker(null);
   }
   function quantity(id: string, delta: number) {
     const line = lines.find((entry) => entry.id === id);
@@ -584,6 +746,7 @@ export function PosWorkspace({
               name: line.variantName,
               priceMinor: String(line.unitPriceMinor),
               available: product?.available ?? null,
+              ...(product?.modifierGroups ? { modifierGroups: product.modifierGroups } : {}),
             },
           };
         },
@@ -679,53 +842,13 @@ export function PosWorkspace({
       setBusy(false);
     }
   }
-  React.useEffect(() => {
-    if (
-      !initialOrderId ||
-      !catalog.branchId ||
-      checkoutAttempt.current ||
-      openedFromList.current === initialOrderId
-    )
-      return;
-    openedFromList.current = initialOrderId;
-    let live = true;
-    setBusy(true);
-    void (async () => {
-      const result = await workspaceRequest(
-        'management/workspace/orders/' +
-          encodeURIComponent(initialOrderId) +
-          '?branchId=' +
-          encodeURIComponent(catalog.branchId),
-      );
-      if (!live) return;
-      if (result.kind === 'draft' || result.kind === 'order') {
-        const opened = await openDraft(initialOrderId, result);
-        if (opened && result.kind === 'order') {
-          setPaidView(true);
-          setSavedPayment({
-            status:
-              result.status === 'voided'
-                ? 'Voided'
-                : result.paymentStatus === 'refunded'
-                  ? 'Refunded'
-                  : result.paymentStatus === 'paid'
-                    ? 'Paid'
-                    : String(result.status),
-            currency: catalog.currency,
-            tableCode: null,
-            paid: null,
-            change: null,
-            outstanding: null,
-            methods: [],
-          });
-        }
-        return;
-      }
+  const applyFinalizedOrder = React.useCallback(
+    (targetOrderId: string, result: Awaited<ReturnType<typeof workspaceRequest>>) => {
       const raw =
         typeof result.snapshot === 'string' ? JSON.parse(result.snapshot) : result.snapshot;
       const invoice = cloudInvoicePrintSnapshot(raw);
       reset();
-      orderId.current = initialOrderId;
+      orderId.current = targetOrderId;
       setViewOnly(true);
       setPaidView(true);
       setSavedPayment({
@@ -734,9 +857,11 @@ export function PosWorkspace({
             ? 'Voided'
             : result.paymentStatus === 'refunded'
               ? 'Refunded'
-              : result.paymentStatus === 'paid'
-                ? 'Paid'
-                : String(result.status),
+              : result.status === 'completed'
+                ? 'Completed'
+                : result.paymentStatus === 'paid'
+                  ? 'Paid'
+                  : String(result.status),
         currency: invoice.currencyCode,
         tableCode: invoice.tableCode ?? null,
         paid: invoice.paidMinor,
@@ -768,6 +893,11 @@ export function PosWorkspace({
             quantity: line.quantity,
             notes: String(item.notes ?? ''),
             savedTotalMinor: String(line.lineTotalMinor),
+            modifiers: (line.modifiers ?? []).map((mod, modIndex) => ({
+              id: `${String(item.id)}-mod-${modIndex}`,
+              name: mod.name,
+              priceDeltaMinor: mod.priceDeltaMinor ?? 0,
+            })),
             product: {
               id: variantId,
               categoryId: null,
@@ -790,7 +920,67 @@ export function PosWorkspace({
       });
       setDiscount(decimal(BigInt(invoice.discountMinor)));
       setDeliveryFee(decimal(BigInt(invoice.deliveryFeeMinor)));
-      setLastInvoice({ snapshot: raw, number: String(result.invoiceNumber) });
+      setLastInvoice({
+        id: typeof result.invoiceId === 'string' ? result.invoiceId : undefined,
+        snapshot: raw,
+        number: String(result.invoiceNumber),
+      });
+      setDrafts((old) => old.filter((draft) => draft.id !== targetOrderId));
+      try {
+        window.sessionStorage.removeItem(attemptStorageKey);
+      } catch {
+        /* Storage is unavailable. */
+      }
+    },
+    [attemptStorageKey],
+  );
+  openDraftRef.current = openDraft;
+
+  React.useEffect(() => {
+    if (
+      !initialOrderId ||
+      !catalog.branchId ||
+      checkoutAttempt.current ||
+      openedFromList.current === initialOrderId
+    )
+      return;
+    openedFromList.current = initialOrderId;
+    let live = true;
+    setBusy(true);
+    void (async () => {
+      const result = await workspaceRequest(
+        'management/workspace/orders/' +
+          encodeURIComponent(initialOrderId) +
+          '?branchId=' +
+          encodeURIComponent(catalog.branchId),
+      );
+      if (!live) return;
+      if (result.kind === 'draft' || result.kind === 'order') {
+        const opened = await openDraft(initialOrderId, result);
+        if (opened && result.kind === 'order') {
+          setPaidView(true);
+          setSavedPayment({
+            status:
+              result.status === 'voided'
+                ? 'Voided'
+                : result.paymentStatus === 'refunded'
+                  ? 'Refunded'
+                  : result.status === 'completed'
+                    ? 'Completed'
+                    : result.paymentStatus === 'paid'
+                      ? 'Paid'
+                      : String(result.status),
+            currency: catalog.currency,
+            tableCode: null,
+            paid: null,
+            change: null,
+            outstanding: null,
+            methods: [],
+          });
+        }
+        return;
+      }
+      applyFinalizedOrder(initialOrderId, result);
     })()
       .catch((cause: unknown) => {
         if (live) setError(message(cause, 'Could not open the saved order.'));
@@ -802,7 +992,63 @@ export function PosWorkspace({
       live = false;
       if (openedFromList.current === initialOrderId) openedFromList.current = '';
     };
-  }, [initialOrderId, catalog.branchId]);
+  }, [initialOrderId, catalog.branchId, applyFinalizedOrder]);
+
+  React.useEffect(() => {
+    const onSynced = (event: Event) => {
+      const openId = orderId.current;
+      if (!openId || paidViewRef.current || paymentInFlight.current || !catalog.branchId) return;
+      const detail = (
+        event as CustomEvent<{
+          events?: Array<{ eventType?: string; aggregateId?: string | null }>;
+          manual?: boolean;
+        }>
+      ).detail;
+      const remoteCompleted = Array.isArray(detail?.events)
+        ? detail.events.some(
+            (ev) => ev.eventType === 'order.completed' && ev.aggregateId === openId,
+          )
+        : false;
+      if (!remoteCompleted && !detail?.manual) return;
+      void workspaceRequest(
+        'management/workspace/orders/' +
+          encodeURIComponent(openId) +
+          '?branchId=' +
+          encodeURIComponent(catalog.branchId),
+      )
+        .then((result) => {
+          if (orderId.current !== openId || paidViewRef.current || paymentInFlight.current) return;
+          if (result.kind === 'finalized') {
+            applyFinalizedOrder(openId, result);
+            setNotice(
+              result.completedByName
+                ? `Order completed by ${String(result.completedByName)} · Invoice ${String(result.invoiceNumber)}`
+                : `Order completed · Invoice ${String(result.invoiceNumber)}`,
+            );
+          } else if (result.kind === 'order' && result.status === 'completed') {
+            void openDraftRef.current(openId, result).then((opened) => {
+              if (!opened) return;
+              setPaidView(true);
+              setDrafts((old) => old.filter((draft) => draft.id !== openId));
+              setSavedPayment({
+                status: 'Completed',
+                currency: catalog.currency,
+                tableCode: null,
+                paid: null,
+                change: null,
+                outstanding: null,
+                methods: [],
+              });
+            });
+          }
+        })
+        .catch(() => {
+          /* Keep the current view intact if the refresh request fails transiently. */
+        });
+    };
+    window.addEventListener('workspace-sync-updated', onSynced);
+    return () => window.removeEventListener('workspace-sync-updated', onSynced);
+  }, [applyFinalizedOrder, catalog.branchId, catalog.currency]);
   async function createCustomer(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
@@ -1008,7 +1254,12 @@ export function PosWorkspace({
           deliveryAddress: string;
           deliveryFeeMinor: number;
           discountMinor: number;
-          items: Array<{ variantId: string; quantity: number; notes: string }>;
+          items: Array<{
+            variantId: string;
+            quantity: number;
+            notes: string;
+            modifiers?: LineModifier[];
+          }>;
         };
         checkoutAttempt.current = buildWebCheckoutRequest({
           checkoutKey: newId(),
@@ -1037,16 +1288,107 @@ export function PosWorkspace({
       reset();
       setDrafts((old) => old.filter((draft) => draft.id !== completedId));
       setNotice('Invoice ' + result.invoiceNumber + ' issued.');
-      if (snapshot && catalog.permissions.includes('printing.invoice')) {
-        setLastInvoice({ snapshot, number: result.invoiceNumber });
+      const runTrackedInvoicePrint = async (
+        target: { id?: string; snapshot: unknown; number: string },
+        options: { isReprint: boolean },
+      ) => {
+        if (!target.id || !catalog.branchId) {
+          printHtml(
+            buildCustomerInvoiceHtml({
+              ...cloudInvoicePrintSnapshot(target.snapshot),
+              paperWidthMm: printWidths.invoice,
+            }),
+            'Invoice ' + target.number,
+          );
+          return;
+        }
+        const idempotencyKey = newId();
+        let jobResult: Awaited<ReturnType<typeof workspaceRequest>>;
+        try {
+          jobResult = await workspaceRequest(
+            'pos/web/invoices/' + encodeURIComponent(target.id) + '/print',
+            'POST',
+            {
+              branchId: catalog.branchId,
+              idempotencyKey,
+              paperWidthMm: printWidths.invoice,
+            },
+          );
+        } catch (firstCause) {
+          if (
+            firstCause instanceof WorkspaceRequestError &&
+            firstCause.code === 'INVOICE_REPRINT_CONFIRM_REQUIRED'
+          ) {
+            const reason =
+              window.prompt('This invoice was already printed. Reason for reprinting?')?.trim() ??
+              '';
+            if (!reason) {
+              throw new Error('A reprint reason is required.');
+            }
+            jobResult = await workspaceRequest(
+              'pos/web/invoices/' + encodeURIComponent(target.id) + '/print',
+              'POST',
+              {
+                branchId: catalog.branchId,
+                idempotencyKey: newId(),
+                paperWidthMm: printWidths.invoice,
+                reprintReason: reason,
+              },
+            );
+          } else {
+            throw firstCause;
+          }
+        }
+        const jobId =
+          typeof jobResult.jobId === 'string' && jobResult.jobId ? jobResult.jobId : null;
         try {
           printHtml(
             buildCustomerInvoiceHtml({
-              ...cloudInvoicePrintSnapshot(snapshot),
+              ...cloudInvoicePrintSnapshot(target.snapshot),
               paperWidthMm: printWidths.invoice,
             }),
-            'Invoice ' + result.invoiceNumber,
+            'Invoice ' + target.number,
           );
+        } catch (printCause) {
+          const printError = message(printCause, 'Browser printing is unavailable.');
+          if (jobId) {
+            await workspaceRequest(
+              'pos/web/invoice-print/' + encodeURIComponent(jobId) + '/attempts',
+              'POST',
+              { branchId: catalog.branchId, status: 'failed', error: printError },
+            ).catch(() => undefined);
+          }
+          throw printCause;
+        }
+        if (jobId) {
+          await workspaceRequest(
+            'pos/web/invoice-print/' + encodeURIComponent(jobId) + '/attempts',
+            'POST',
+            { branchId: catalog.branchId, status: 'submitted' },
+          ).catch(() => undefined);
+        }
+        if (options.isReprint) {
+          setNotice(
+            jobResult.warning
+              ? 'Invoice ' +
+                  target.number +
+                  ' submitted to print dialog. ' +
+                  String(jobResult.warning)
+              : 'Invoice ' +
+                  target.number +
+                  ' submitted to the browser print dialog. Paper output is unconfirmed.',
+          );
+        }
+      };
+      if (snapshot && catalog.permissions.includes('printing.invoice')) {
+        const printedTarget = {
+          id: typeof result.invoiceId === 'string' ? result.invoiceId : undefined,
+          snapshot,
+          number: String(result.invoiceNumber),
+        };
+        setLastInvoice(printedTarget);
+        try {
+          await runTrackedInvoicePrint(printedTarget, { isReprint: false });
         } catch {
           setNotice('Invoice ' + result.invoiceNumber + ' issued. Use Print invoice to try again.');
         }
@@ -1270,6 +1612,9 @@ export function PosWorkspace({
                   <small>{product.categoryName}</small>
                   <strong>{product.productName}</strong>
                   <span className="web-variant">{product.name}</span>
+                  {!!product.modifierGroups?.length && (
+                    <small className="web-product-mod-hint">Options available</small>
+                  )}
                   <b>{formatMinor(product.priceMinor, catalog.currency)}</b>
                 </button>
               ))}
@@ -1477,8 +1822,32 @@ export function PosWorkspace({
                         {formatMinor(line.product.priceMinor, displayCurrency)}
                       </small>
                       {!!line.modifiers?.length && (
-                        <small>Modifiers: {line.modifiers.map((mod) => mod.name).join(', ')}</small>
+                        <small>
+                          Modifiers:{' '}
+                          {line.modifiers
+                            .map(
+                              (mod) =>
+                                `${mod.name}${mod.priceDeltaMinor ? ` (+${formatMinor(mod.priceDeltaMinor, displayCurrency)})` : ''}`,
+                            )
+                            .join(', ')}
+                        </small>
                       )}
+                      {!viewOnly &&
+                        !isLinePrinted &&
+                        Boolean(
+                          (
+                            catalog.products.find((p) => p.id === line.variantId)?.modifierGroups ??
+                            line.product.modifierGroups
+                          )?.length,
+                        ) && (
+                          <button
+                            type="button"
+                            className="web-modifier-edit"
+                            onClick={() => openLineModifiers(line)}
+                          >
+                            Edit modifiers
+                          </button>
+                        )}
                       <small>
                         {previous === 'failed'
                           ? 'Print submission failed'
@@ -1610,6 +1979,43 @@ export function PosWorkspace({
                     ))}
                   </select>
                 </label>
+                {canDiscount && (catalog.discountPresets?.length ?? 0) > 0 && (
+                  <label>
+                    <span>Discount preset</span>
+                    <select
+                      aria-label="Discount preset"
+                      defaultValue=""
+                      disabled={viewOnly || !lines.length}
+                      onChange={(e) => {
+                        const preset = catalog.discountPresets?.find(
+                          (p) => p.id === e.target.value,
+                        );
+                        if (!preset || !totals) return;
+                        let computed =
+                          preset.discountType === 'fixed'
+                            ? BigInt(preset.value)
+                            : (totals.subtotalMinor * BigInt(preset.value) + 5000n) / 10000n;
+                        if (preset.maxDiscountMinor && computed > BigInt(preset.maxDiscountMinor)) {
+                          computed = BigInt(preset.maxDiscountMinor);
+                        }
+                        if (computed > totals.subtotalMinor) computed = totals.subtotalMinor;
+                        changed();
+                        setDiscount(decimal(computed));
+                      }}
+                    >
+                      <option value="">Custom / none</option>
+                      {catalog.discountPresets!.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} (
+                          {p.discountType === 'percent'
+                            ? `${(Number(p.value) / 100).toFixed(2)}%`
+                            : formatMinor(p.value, catalog.currency)}
+                          )
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <label>
                   <span>Discount</span>
                   <span className="web-currency-input">
@@ -1706,49 +2112,126 @@ export function PosWorkspace({
               </p>
             )}
             {lastInvoice &&
-              (!paidView || catalog.permissions.includes('printing.invoice.reprint')) && (
+              (!paidView ||
+                catalog.permissions.includes('printing.invoice.reprint') ||
+                catalog.permissions.includes('printing.invoice')) && (
                 <button
                   type="button"
                   className="web-pos-new"
+                  disabled={busy}
                   onClick={() => {
                     if (!window.confirm('Print invoice ' + lastInvoice.number + ' again?')) return;
-                    try {
-                      printHtml(
-                        buildCustomerInvoiceHtml({
-                          ...cloudInvoicePrintSnapshot(lastInvoice.snapshot),
-                          paperWidthMm: printWidths.invoice,
-                        }),
-                        'Invoice ' + lastInvoice.number,
-                      );
-                    } catch (cause) {
-                      setError(message(cause, 'Invoice printing failed.'));
-                    }
+                    void (async () => {
+                      setBusy(true);
+                      setError('');
+                      try {
+                        if (!lastInvoice.id || !catalog.branchId) {
+                          printHtml(
+                            buildCustomerInvoiceHtml({
+                              ...cloudInvoicePrintSnapshot(lastInvoice.snapshot),
+                              paperWidthMm: printWidths.invoice,
+                            }),
+                            'Invoice ' + lastInvoice.number,
+                          );
+                          return;
+                        }
+                        let jobResult: Awaited<ReturnType<typeof workspaceRequest>>;
+                        try {
+                          jobResult = await workspaceRequest(
+                            'pos/web/invoices/' + encodeURIComponent(lastInvoice.id) + '/print',
+                            'POST',
+                            {
+                              branchId: catalog.branchId,
+                              idempotencyKey: newId(),
+                              paperWidthMm: printWidths.invoice,
+                            },
+                          );
+                        } catch (firstCause) {
+                          if (
+                            firstCause instanceof WorkspaceRequestError &&
+                            firstCause.code === 'INVOICE_REPRINT_CONFIRM_REQUIRED'
+                          ) {
+                            const reason =
+                              window
+                                .prompt('This invoice was already printed. Reason for reprinting?')
+                                ?.trim() ?? '';
+                            if (!reason) {
+                              setError('A reprint reason is required.');
+                              return;
+                            }
+                            jobResult = await workspaceRequest(
+                              'pos/web/invoices/' + encodeURIComponent(lastInvoice.id) + '/print',
+                              'POST',
+                              {
+                                branchId: catalog.branchId,
+                                idempotencyKey: newId(),
+                                paperWidthMm: printWidths.invoice,
+                                reprintReason: reason,
+                              },
+                            );
+                          } else {
+                            throw firstCause;
+                          }
+                        }
+                        const jobId =
+                          typeof jobResult.jobId === 'string' && jobResult.jobId
+                            ? jobResult.jobId
+                            : null;
+                        try {
+                          printHtml(
+                            buildCustomerInvoiceHtml({
+                              ...cloudInvoicePrintSnapshot(lastInvoice.snapshot),
+                              paperWidthMm: printWidths.invoice,
+                            }),
+                            'Invoice ' + lastInvoice.number,
+                          );
+                        } catch (printCause) {
+                          const printError = message(
+                            printCause,
+                            'Browser printing is unavailable.',
+                          );
+                          if (jobId) {
+                            await workspaceRequest(
+                              'pos/web/invoice-print/' + encodeURIComponent(jobId) + '/attempts',
+                              'POST',
+                              { branchId: catalog.branchId, status: 'failed', error: printError },
+                            ).catch(() => undefined);
+                          }
+                          throw printCause;
+                        }
+                        if (jobId) {
+                          await workspaceRequest(
+                            'pos/web/invoice-print/' + encodeURIComponent(jobId) + '/attempts',
+                            'POST',
+                            { branchId: catalog.branchId, status: 'submitted' },
+                          ).catch(() => undefined);
+                        }
+                        setNotice(
+                          jobResult.warning
+                            ? 'Invoice ' +
+                                lastInvoice.number +
+                                ' submitted to print dialog. ' +
+                                String(jobResult.warning)
+                            : 'Invoice ' +
+                                lastInvoice.number +
+                                ' submitted to the browser print dialog. Paper output is unconfirmed.',
+                        );
+                      } catch (cause) {
+                        setError(message(cause, 'Invoice printing failed.'));
+                      } finally {
+                        setBusy(false);
+                      }
+                    })();
                   }}
                 >
-                  {paidView ? 'Reprint invoice' : 'Print invoice'}
+                  Print invoice
                 </button>
               )}
-            {!viewOnly && canCreate && (
-              <button
-                type="button"
-                className="web-pos-new"
-                disabled={busy || saving || !signature || lastSignature.current === signature}
-                onClick={() => {
-                  void persist(signature)
-                    .then(() => setNotice('Order saved.'))
-                    .catch((cause: unknown) =>
-                      setError(message(cause, 'Could not save the order.')),
-                    );
-                }}
-              >
-                {saving ? 'Saving…' : 'Save order'}
-              </button>
-            )}
             {(!viewOnly || payableDraft) && (
               <button
                 type="button"
                 className="web-pay-button"
-                disabled={!canPay || !lines.length || busy || saving || hasModifiers}
+                disabled={!canPay || !lines.length || busy || saving || hasLegacyModifiers}
                 aria-describedby={checkoutGuidance ? 'web-checkout-guidance' : undefined}
                 onClick={beginPayment}
               >
@@ -1764,6 +2247,87 @@ export function PosWorkspace({
         </aside>
       </div>
 
+      {modifierPicker && (
+        <div className="web-pos-overlay">
+          <form
+            className="web-pos-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={'Modifiers for ' + modifierPicker.product.productName}
+            onSubmit={confirmModifiers}
+          >
+            <h2>{modifierPicker.product.productName}</h2>
+            <p>
+              {modifierPicker.product.name} ·{' '}
+              <strong>
+                {formatMinor(
+                  BigInt(modifierPicker.product.priceMinor) +
+                    (modifierPicker.product.modifierGroups ?? []).reduce(
+                      (sum, group) =>
+                        sum +
+                        group.modifiers
+                          .filter((opt) => modifierPicker.selectedIds.includes(opt.id))
+                          .reduce((acc, opt) => acc + BigInt(opt.priceDeltaMinor), 0n),
+                      0n,
+                    ),
+                  catalog.currency,
+                )}
+              </strong>
+            </p>
+            {(modifierPicker.product.modifierGroups ?? []).map((group) => {
+              const requiredMin = Math.max(group.minSelect, group.isRequired ? 1 : 0);
+              const ruleLabel = [
+                requiredMin > 0 ? `Required (min ${requiredMin})` : 'Optional',
+                group.maxSelect !== null ? `max ${group.maxSelect}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return (
+                <fieldset className="web-payment-row" key={group.id}>
+                  <legend>
+                    {group.name} · {ruleLabel}
+                  </legend>
+                  {group.modifiers.map((option) => {
+                    const checked = modifierPicker.selectedIds.includes(option.id);
+                    const isSingleRequired = group.maxSelect === 1 && requiredMin === 1;
+                    return (
+                      <label className="web-modifier-option" key={option.id}>
+                        <span>
+                          <input
+                            type={isSingleRequired ? 'radio' : 'checkbox'}
+                            name={'mod-group-' + group.id}
+                            checked={checked}
+                            onChange={() => togglePickerModifier(group, option.id)}
+                          />
+                          <span>{option.name}</span>
+                        </span>
+                        <b>
+                          {option.priceDeltaMinor
+                            ? `+${formatMinor(option.priceDeltaMinor, catalog.currency)}`
+                            : 'Included'}
+                        </b>
+                      </label>
+                    );
+                  })}
+                </fieldset>
+              );
+            })}
+            {modifierPicker.error && (
+              <p className="form-error" role="alert">
+                {modifierPicker.error}
+              </p>
+            )}
+            <div className="web-dialog-actions">
+              <button type="button" className="web-pos-new" onClick={() => setModifierPicker(null)}>
+                Cancel
+              </button>
+              <button type="submit">
+                {modifierPicker.lineId ? 'Update item' : 'Add to order'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {paymentOpen && (
         <div className="web-pos-overlay">
           <form

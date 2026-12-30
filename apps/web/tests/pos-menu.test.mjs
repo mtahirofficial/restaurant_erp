@@ -66,7 +66,7 @@ test('web POS includes desktop-style order controls and menu data', () => {
   assert.match(html, /T08/);
   assert.match(html, /Sales tax/);
   assert.doesNotMatch(html, /Selection preview/);
-  assert.match(html, /Save order/);
+  assert.doesNotMatch(html, /Save order/);
   assert.match(html, /Your account needs order creation and payment permissions/);
 });
 

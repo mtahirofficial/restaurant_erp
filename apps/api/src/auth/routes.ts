@@ -472,9 +472,11 @@ async function currentUser(org: string, user: string, sessionBranch?: string | n
 }
 authRouter.get('/me', authenticate, async (request, response, next) => {
   try {
+    const csrfCookie = request.cookies?.csrf_token;
     response.json({
       user: await currentUser(request.auth!.org, request.auth!.sub, request.auth!.branch),
       branchId: request.auth!.branch,
+      ...(typeof csrfCookie === 'string' && csrfCookie ? { csrfToken: csrfCookie } : {}),
     });
   } catch (error) {
     return next(error);
@@ -1459,9 +1461,10 @@ rolesRouter.get('/', requirePermission('roles.view'), async (req, res, next) => 
       roles.set(role.id, role);
     }
     res.json({
-      roles: [...roles.values()]
-        .filter((role) => ['owner', 'cashier'].includes(role.name.toLowerCase()))
-        .map((role) => ({ ...role, permissions: role.permissions.join(',') })),
+      roles: [...roles.values()].map((role) => ({
+        ...role,
+        permissions: role.permissions.join(','),
+      })),
     });
   } catch (e) {
     return next(e);

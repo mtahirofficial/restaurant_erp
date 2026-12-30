@@ -8,6 +8,12 @@ import {
 import { uuid } from '../auth/security.js';
 import { consumeMysqlSaleIngredients } from '../db/mysql-inventory.js';
 import { publishWebSyncEvent, webOriginDeviceId } from '../sync/web-publish.js';
+import {
+  hasOrderItemModifierIdColumn,
+  loadModifierGroupsForProducts,
+  ModifierValidationError,
+  validateSelectedModifiers,
+} from './modifiers.js';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -79,8 +85,18 @@ export function parseWebCheckout(value: unknown) {
     invalid('An order must contain 1 to 100 items.');
   const items = body.items.map((value: unknown) => {
     const row = record(value);
-    if (row.modifiers != null && (!Array.isArray(row.modifiers) || row.modifiers.length))
-      invalid('Product modifiers are not configured for this POS.');
+    let modifierIds: string[] = [];
+    if (row.modifierIds != null) {
+      if (!Array.isArray(row.modifierIds)) invalid('Modifier IDs must be an array.');
+      modifierIds = row.modifierIds.map((entry) => id(entry, 'Modifier ID'));
+    } else if (row.modifiers != null) {
+      if (!Array.isArray(row.modifiers)) invalid('Product modifiers must be an array.');
+      modifierIds = row.modifiers.map((entry) => {
+        if (typeof entry === 'string') return id(entry, 'Modifier ID');
+        const mod = record(entry);
+        return id(mod.modifierId ?? mod.id, 'Modifier ID');
+      });
+    }
     if (
       !Number.isSafeInteger(row.quantity) ||
       Number(row.quantity) < 1 ||
@@ -91,6 +107,7 @@ export function parseWebCheckout(value: unknown) {
       variantId: id(row.variantId, 'Product variant'),
       quantity: Number(row.quantity),
       notes: text(row.notes, 'Item notes', 2000),
+      modifierIds,
     };
   });
   if (new Set(items.map((item) => item.variantId)).size !== items.length)
@@ -218,6 +235,11 @@ export async function checkoutWebPos(
         'This draft is unavailable or has already been paid.',
       );
     const draftItems = new Map<string, RowDataPacket>();
+    const hasModIdCol = await hasOrderItemModifierIdColumn(connection);
+    const draftModifiersByItem = new Map<
+      string,
+      Array<{ id: string; modifierId: string | null; name: string; priceDeltaMinor: bigint }>
+    >();
     if (draft) {
       const previous = await rows(
         connection,
@@ -231,18 +253,40 @@ export async function checkoutWebPos(
         connection,
         `SELECT (SELECT COUNT(*) FROM order_payments WHERE organization_id=? AND order_id=?) payments,
           (SELECT COUNT(*) FROM customer_invoices WHERE organization_id=? AND order_id=?) invoices,
-          (SELECT COUNT(*) FROM stock_movements WHERE organization_id=? AND source_type='sale' AND source_id=?) movements,
-          (SELECT COUNT(*) FROM order_item_modifiers m JOIN order_items i ON i.organization_id=m.organization_id
-            AND i.id=m.order_item_id WHERE i.organization_id=? AND i.order_id=?) modifiers`,
-        [org, draft.id, org, draft.id, org, draft.id, org, draft.id],
+          (SELECT COUNT(*) FROM stock_movements WHERE organization_id=? AND source_type='sale' AND source_id=?) movements`,
+        [org, draft.id, org, draft.id, org, draft.id],
       );
+      const existingModRows =
+        previous.length > 0
+          ? await rows(
+              connection,
+              hasModIdCol
+                ? `SELECT m.id,m.order_item_id,m.modifier_id,m.name_snapshot,m.price_delta_minor
+                   FROM order_item_modifiers m JOIN order_items i ON i.organization_id=m.organization_id
+                   AND i.id=m.order_item_id WHERE i.organization_id=? AND i.order_id=? ORDER BY m.created_at,m.id`
+                : `SELECT m.id,m.order_item_id,m.name_snapshot,m.price_delta_minor
+                   FROM order_item_modifiers m JOIN order_items i ON i.organization_id=m.organization_id
+                   AND i.id=m.order_item_id WHERE i.organization_id=? AND i.order_id=? ORDER BY m.created_at,m.id`,
+              [org, draft.id],
+            )
+          : [];
+      for (const mod of existingModRows) {
+        const key = String(mod.order_item_id);
+        const list = draftModifiersByItem.get(key) ?? [];
+        list.push({
+          id: String(mod.id),
+          modifierId: hasModIdCol && mod.modifier_id ? String(mod.modifier_id) : null,
+          name: String(mod.name_snapshot ?? ''),
+          priceDeltaMinor: BigInt(String(mod.price_delta_minor ?? 0)),
+        });
+        draftModifiersByItem.set(key, list);
+      }
       if (
         draftItems.size !== input.items.length ||
         draftItems.size !== previous.length ||
         Number(effects?.payments) ||
         Number(effects?.invoices) ||
         Number(effects?.movements) ||
-        Number(effects?.modifiers) ||
         draft.order_type !== input.orderType ||
         (draft.customer_id ?? null) !== input.customerId ||
         (draft.dining_table_id ?? null) !== input.tableId ||
@@ -305,7 +349,7 @@ export async function checkoutWebPos(
 
     const variants = await rows(
       connection,
-      `SELECT v.id,v.code,v.name,v.price_minor,p.name product_name FROM product_variants v
+      `SELECT v.id,v.product_id,v.code,v.name,v.price_minor,p.name product_name FROM product_variants v
        JOIN products p ON p.organization_id=v.organization_id AND p.id=v.product_id
        WHERE v.organization_id=? AND v.is_active=1 AND p.is_active=1
        AND v.id IN (${input.items.map(() => '?').join(',')}) FOR UPDATE`,
@@ -318,11 +362,55 @@ export async function checkoutWebPos(
         'PRODUCT_UNAVAILABLE',
         'One or more products are unavailable. Refresh the menu.',
       );
+    const modifierGroupsByProduct = await loadModifierGroupsForProducts(
+      connection,
+      org,
+      variants.map((variant) => String(variant.product_id)),
+    );
     const priced = input.items.map((item) => {
       const product = byId.get(item.variantId)!;
       const saved = draftItems.get(item.variantId);
       const price = BigInt(String(product.price_minor));
       const taxBps = Number(tax?.rate_basis_points ?? 0);
+      const savedMods = saved ? (draftModifiersByItem.get(String(saved.id)) ?? []) : [];
+      // Reject paying a draft with unrequested or mismatched persisted modifiers.
+      if (saved && savedMods.length > 0 && item.modifierIds.length === 0) {
+        throw new WebCheckoutError(
+          409,
+          'DRAFT_CHANGED',
+          'Draft items include modifiers. Reopen the draft before taking payment.',
+        );
+      }
+      let resolvedMods;
+      try {
+        resolvedMods = validateSelectedModifiers(
+          modifierGroupsByProduct.get(String(product.product_id).toLowerCase()),
+          item.modifierIds,
+        );
+      } catch (err) {
+        if (err instanceof ModifierValidationError) {
+          throw new WebCheckoutError(err.status, err.code, err.message);
+        }
+        throw err;
+      }
+      if (saved) {
+        const savedKeys = savedMods
+          .map((m) => `${(m.modifierId ?? m.id).toLowerCase()}|${m.name}|${m.priceDeltaMinor}`)
+          .sort();
+        const incomingKeys = resolvedMods
+          .map((m) => `${m.modifierId.toLowerCase()}|${m.name}|${m.priceDeltaMinor}`)
+          .sort();
+        if (
+          savedKeys.length !== incomingKeys.length ||
+          !savedKeys.every((val, idx) => val === incomingKeys[idx])
+        ) {
+          throw new WebCheckoutError(
+            409,
+            'DRAFT_CHANGED',
+            'Draft item modifiers changed. Reopen the draft before taking payment.',
+          );
+        }
+      }
       if (
         draft &&
         (!saved ||
@@ -340,6 +428,17 @@ export async function checkoutWebPos(
       return {
         ...item,
         id: saved ? String(saved.id) : uuid(),
+        modifiers: resolvedMods.map((mod) => ({
+          id: saved
+            ? (savedMods.find(
+                (entry) =>
+                  (entry.modifierId ?? entry.id).toLowerCase() === mod.modifierId.toLowerCase(),
+              )?.id ?? uuid())
+            : uuid(),
+          modifierId: mod.modifierId,
+          name: mod.name,
+          priceDeltaMinor: mod.priceDeltaMinor,
+        })),
         product: saved
           ? {
               ...product,
@@ -460,6 +559,30 @@ export async function checkoutWebPos(
             at,
           ],
         );
+        for (const mod of item.modifiers) {
+          if (hasModIdCol) {
+            await connection.query(
+              `INSERT INTO order_item_modifiers(id,organization_id,order_item_id,modifier_id,name_snapshot,price_delta_minor,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)`,
+              [
+                mod.id,
+                org,
+                line.id,
+                mod.modifierId,
+                mod.name,
+                mod.priceDeltaMinor.toString(),
+                at,
+                at,
+              ],
+            );
+          } else {
+            await connection.query(
+              `INSERT INTO order_item_modifiers(id,organization_id,order_item_id,name_snapshot,price_delta_minor,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?)`,
+              [mod.id, org, line.id, mod.name, mod.priceDeltaMinor.toString(), at, at],
+            );
+          }
+        }
       }
       if (input.orderType === 'delivery') {
         await connection.query(
@@ -591,6 +714,12 @@ export async function checkoutWebPos(
               taxRateBasisPoints: item.taxRateBasisPoints,
               taxRateName: tax?.name ?? null,
               notes: item.notes || null,
+              modifiers: item.modifiers.map((mod) => ({
+                id: mod.id,
+                modifierId: mod.modifierId,
+                name: mod.name,
+                priceDeltaMinor: mod.priceDeltaMinor.toString(),
+              })),
             };
           }),
           payments: paymentSnapshots,
@@ -687,7 +816,11 @@ export async function checkoutWebPos(
             taxRateBasisPoints: item.taxRateBasisPoints,
             taxRateNameSnapshot: tax?.name ?? null,
             notes: item.notes || null,
-            modifiers: [],
+            modifiers: item.modifiers.map((mod) => ({
+              id: mod.id,
+              nameSnapshot: mod.name,
+              priceDeltaMinor: safeMinor(mod.priceDeltaMinor),
+            })),
           };
         });
         const syncPayments = paymentSnapshots.map((p) => ({

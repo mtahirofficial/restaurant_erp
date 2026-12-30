@@ -102,8 +102,40 @@ test('checkout explains configuration, permission and amount blockers', () => {
     'configuration',
   );
   assert.equal(getWebCheckoutGuidance({ ...ready, hasModifiers: true }).kind, 'configuration');
+  assert.equal(
+    getWebCheckoutGuidance({ ...ready, hasLegacyModifiers: true }).kind,
+    'configuration',
+  );
+  assert.equal(getWebCheckoutGuidance({ ...ready, hasLegacyModifiers: false }), null);
   assert.equal(getWebCheckoutGuidance({ ...ready, supportedTax: false }).kind, 'tax');
   assert.equal(getWebCheckoutGuidance({ ...ready, validTotal: false }).kind, 'total');
+});
+
+test('web checkout sends catalog modifierIds without client prices', () => {
+  const request = buildWebCheckoutRequest({
+    checkoutKey: 'key',
+    branchId: 'branch',
+    draftOrderId: null,
+    taxRateId: null,
+    cart: {
+      ...cart,
+      items: [
+        {
+          variantId: 'burger',
+          quantity: 1,
+          notes: '',
+          modifiers: [
+            { id: 'row-1', modifierId: 'mod-cheese', name: 'Cheese', priceDeltaMinor: 9 },
+          ],
+        },
+      ],
+    },
+    totalMinor: 6000n,
+    payments: [{ method: 'cash', amountMinor: 6000n, tenderedMinor: 6000n }],
+  });
+  assert.deepEqual(request.items, [
+    { variantId: 'burger', quantity: 1, notes: '', modifierIds: ['mod-cheese'] },
+  ]);
 });
 
 test('kitchen print readiness never requires delivery details while checkout still requires them', () => {

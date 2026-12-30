@@ -325,19 +325,36 @@ export async function materializePurchasing(
       created_at: at,
       updated_at: at,
     });
+    const retDelta = integer(line.movementQuantityDeltaScaled, true);
+    const retValAfter = integer(line.inventoryValueAfterMinor);
+    const retQtyAfter = integer(line.quantityAfterScaled);
+    const retValChange = integer(line.inventoryValueChangeMinor, true);
+    const [curCost] = await ctx.connection.query<RowDataPacket[]>(
+      'SELECT average_cost_paisa FROM inventory_costs WHERE organization_id=? AND location_id=? AND ingredient_id=?',
+      [ctx.organizationId, str(p.stockLocationId), str(line.ingredientId)],
+    );
+    const curWac = curCost[0] ? parseScaledDecimal(String(curCost[0].average_cost_paisa)) : 0n;
+    const expectedAtWac = (-retDelta * curWac + 500_000_000_000n) / 1_000_000_000_000n;
+    const expectedWac =
+      retQtyAfter === 0n
+        ? 0n
+        : -retValChange !== expectedAtWac
+          ? (retValAfter * 1_000_000_000_000n + retQtyAfter / 2n) / retQtyAfter
+          : undefined;
     await applyMovement(ctx, {
       id: str(line.movementId),
       locationId: str(p.stockLocationId),
       ingredientId: str(line.ingredientId),
-      delta: integer(line.movementQuantityDeltaScaled, true),
+      delta: retDelta,
       cost: integer(line.movementUnitCostScaled),
       sourceType: 'supplier_return',
       sourceId: id,
       at,
       expectedBefore: integer(line.quantityBeforeScaled),
-      expectedAfter: integer(line.quantityAfterScaled),
-      expectedValue: integer(line.inventoryValueAfterMinor),
-      valueDelta: integer(line.inventoryValueChangeMinor, true),
+      expectedAfter: retQtyAfter,
+      ...(expectedWac !== undefined ? { expectedWac } : {}),
+      expectedValue: retValAfter,
+      valueDelta: retValChange,
     });
   }
   return true;

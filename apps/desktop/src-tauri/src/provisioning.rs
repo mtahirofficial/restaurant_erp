@@ -513,7 +513,6 @@ fn provision_data(
         ("permissions", "permissions", true),
         ("userBranchAccess", "user_branch_access", false),
         ("userRoleAssignments", "user_roles", false),
-        ("rolePermissions", "role_permissions", true),
         ("device", "devices", false),
         ("units", "units", false),
         ("categories", "product_categories", false),
@@ -528,6 +527,53 @@ fn provision_data(
         ("printerConfigurations", "printer_devices", false),
     ] {
         put_rows(&tx, data, key, table, ignore || preserve_local_changes)?;
+    }
+
+    // Map MySQL permission UUIDs to SQLite's local permission IDs by unique permission code.
+    let mut cloud_perm_code_by_id = std::collections::HashMap::<String, String>::new();
+    for value in data
+        .get("permissions")
+        .and_then(Value::as_array)
+        .ok_or("Missing permissions collection")?
+    {
+        let row = value.as_object().ok_or("Invalid permissions row")?;
+        if let (Some(pid), Some(code)) = (
+            row.get("id").and_then(Value::as_str),
+            row.get("code").and_then(Value::as_str),
+        ) {
+            cloud_perm_code_by_id.insert(pid.to_owned(), code.to_owned());
+        }
+    }
+    let mut local_perm_id_by_code = std::collections::HashMap::<String, String>::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT id,code FROM permissions")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let local_id: String = row.get(0).map_err(|e| e.to_string())?;
+            let code: String = row.get(1).map_err(|e| e.to_string())?;
+            local_perm_id_by_code.insert(code, local_id);
+        }
+    }
+    for value in data
+        .get("rolePermissions")
+        .and_then(Value::as_array)
+        .ok_or("Missing rolePermissions collection")?
+    {
+        let mut row = value
+            .as_object()
+            .ok_or("Invalid rolePermissions row")?
+            .clone();
+        if let Some(cloud_pid) = row.get("permission_id").and_then(Value::as_str) {
+            if let Some(local_pid) = cloud_perm_code_by_id
+                .get(cloud_pid)
+                .and_then(|code| local_perm_id_by_code.get(code))
+            {
+                row.insert("permission_id".into(), Value::String(local_pid.clone()));
+            }
+        }
+        upsert_row(&tx, "role_permissions", row, true)?;
     }
 
     for value in data
@@ -753,7 +799,7 @@ fn recover_activation(paths: &Paths) -> Result<(), String> {
     )
 }
 
-fn install_files(
+pub(crate) fn install_files(
     active: &Path,
     snapshot: &Value,
     org: &str,

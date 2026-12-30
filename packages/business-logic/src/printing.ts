@@ -35,6 +35,7 @@ export interface InvoiceLineSnapshot {
   discountMinor: number;
   taxMinor: number;
   taxName?: string | null;
+  modifiers?: Array<{ name: string; priceDeltaMinor?: number }>;
 }
 export interface InvoicePaymentSnapshot {
   method: string;
@@ -147,7 +148,7 @@ export function buildCustomerInvoiceHtml(invoice: CustomerInvoiceSnapshot): stri
   const rows = invoice.lines
     .map(
       (line) =>
-        `<div class="invoice-item avoid"><div class="invoice-row"><span class="invoice-item-name">${text(line.quantity)} × ${text(line.productName)}${line.variantName ? ` <small class="invoice-item-variant">${text(line.variantName)}</small>` : ''}</span><b>${money(line.lineTotalMinor)}</b></div>${line.discountMinor || line.taxMinor ? `<div class="invoice-item-detail">${line.discountMinor ? `discount ${money(line.discountMinor)}` : ''}${line.discountMinor && line.taxMinor ? ' · ' : ''}${line.taxName && line.taxMinor ? `${text(line.taxName)} ${money(line.taxMinor)}` : line.taxMinor ? `Tax ${money(line.taxMinor)}` : ''}</div>` : ''}</div>`,
+        `<div class="invoice-item avoid"><div class="invoice-row"><span class="invoice-item-name">${text(line.quantity)} × ${text(line.productName)}${line.variantName ? ` <small class="invoice-item-variant">${text(line.variantName)}</small>` : ''}</span><b>${money(line.lineTotalMinor)}</b></div>${line.modifiers?.length ? `<div class="invoice-item-detail">${line.modifiers.map((mod) => `+ ${text(mod.name)}${mod.priceDeltaMinor ? ` (${money(mod.priceDeltaMinor)})` : ''}`).join(', ')}</div>` : ''}${line.discountMinor || line.taxMinor ? `<div class="invoice-item-detail">${line.discountMinor ? `discount ${money(line.discountMinor)}` : ''}${line.discountMinor && line.taxMinor ? ' · ' : ''}${line.taxName && line.taxMinor ? `${text(line.taxName)} ${money(line.taxMinor)}` : line.taxMinor ? `Tax ${money(line.taxMinor)}` : ''}</div>` : ''}</div>`,
     )
     .join('');
   const date = invoiceDateParts(invoice.issuedAt);

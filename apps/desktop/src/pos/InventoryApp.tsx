@@ -110,6 +110,14 @@ export function InventoryApp({
     void reload();
   }, []);
   React.useEffect(() => {
+    const onSynced = () => {
+      if (ingredientOpen || operation) return;
+      void reload();
+    };
+    window.addEventListener('desktop-sync-applied', onSynced);
+    return () => window.removeEventListener('desktop-sync-applied', onSynced);
+  }, [ingredientOpen, operation, reload]);
+  React.useEffect(() => {
     if (data?.dataSource !== 'cloud') return;
     const timer = window.setInterval(() => {
       if (navigator.onLine) void reload();

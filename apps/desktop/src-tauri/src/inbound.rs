@@ -82,7 +82,7 @@ pub(super) fn optional_i64(value: &Value, key: &str) -> Result<Option<i64>, Stri
         _ => Err(format!("Invalid {key}")),
     }
 }
-fn round_half_up_i128(numerator: i128, denominator: i128) -> i128 {
+pub(super) fn round_half_up_i128(numerator: i128, denominator: i128) -> i128 {
     (numerator + denominator / 2) / denominator
 }
 pub(super) fn decimal(n: i64) -> String {
@@ -738,6 +738,145 @@ fn reduce(
                     optional_text(p,"taxRegistration")?,optional_text(p,"notes")?,scaled(p,"paymentTermsDays",false)?,
                     at]).map_err(|e| e.to_string())?;
         }
+        "product.created" => {
+            let key = id(s, "id")?;
+            if key != aggregate || text(p, "entityId")? != key {
+                return Err("Product identity differs.".into());
+            }
+            let at = text(s, "updatedAt")?;
+            let created = text(s, "createdAt")?;
+            fresh(tx, "products", org, key, at, true)?;
+            let category_id: Option<String> = match s.get("category") {
+                Some(cat) if cat.is_object() => {
+                    let cid = id(cat, "id")?;
+                    let cname = text(cat, "name")?;
+                    let existing_by_name: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM product_categories WHERE organization_id=?1 AND name=?2",
+                            params![org, cname],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(found) = existing_by_name {
+                        Some(found)
+                    } else {
+                        let existing_by_id: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM product_categories WHERE organization_id=?1 AND id=?2)",
+                                params![org, cid],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if !existing_by_id {
+                            let sort_order = cat
+                                .get("sortOrder")
+                                .and_then(Value::as_i64)
+                                .ok_or("Invalid category sortOrder")?;
+                            tx.execute(
+                                "INSERT INTO product_categories(id,organization_id,parent_id,name,sort_order,created_at,updated_at)
+                                 VALUES(?1,?2,NULL,?3,?4,?5,?6)",
+                                params![cid, org, cname, sort_order, text(cat, "createdAt")?, text(cat, "updatedAt")?],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        Some(cid.to_string())
+                    }
+                }
+                None | Some(Value::Null) => None,
+                _ => return Err("Invalid product category.".into()),
+            };
+            let is_active = s["isActive"].as_bool().ok_or("Invalid product isActive")?;
+            tx.execute(
+                "INSERT INTO products(id,organization_id,category_id,code,name,product_type,is_active,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    key,
+                    org,
+                    category_id,
+                    text(s, "code")?,
+                    text(s, "name")?,
+                    text(s, "productType")?,
+                    is_active as i64,
+                    created,
+                    at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let variant = s.get("variant").filter(|v| v.is_object()).ok_or("Missing product variant")?;
+            let vid = id(variant, "id")?;
+            let v_active = variant["isActive"].as_bool().ok_or("Invalid variant isActive")?;
+            let price_minor = scaled(variant, "priceMinor", false)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO product_variants(id,organization_id,product_id,code,name,price_minor,is_active,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    vid,
+                    org,
+                    key,
+                    text(variant, "code")?,
+                    text(variant, "name")?,
+                    price_minor,
+                    v_active as i64,
+                    created,
+                    at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        "recipe.status.updated" => {
+            let key = id(s, "id")?;
+            if key != aggregate || text(p, "entityId")? != key {
+                return Err("Recipe identity differs.".into());
+            }
+            let status = text(s, "status")?;
+            if !["active", "inactive"].contains(&status) {
+                return Err("Invalid recipe status.".into());
+            }
+            let at = text(s, "updatedAt")?;
+            fresh(tx, "recipes", org, key, at, false)?;
+            tx.execute(
+                "UPDATE recipes SET status=?1,updated_at=?2 WHERE organization_id=?3 AND id=?4",
+                params![status, at, org, key],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        "branch.saved" => {
+            let key = id(s, "id")?;
+            if key != aggregate || text(p, "entityId")? != key {
+                return Err("Branch identity differs.".into());
+            }
+            let creating = match text(p, "operation")? {
+                "created" => true,
+                "updated" => false,
+                _ => return Err("Invalid branch operation.".into()),
+            };
+            let status = text(s, "status")?;
+            if !["active", "inactive"].contains(&status) {
+                return Err("Invalid branch status.".into());
+            }
+            let at = text(s, "updatedAt")?;
+            let created = text(s, "createdAt")?;
+            fresh(tx, "branches", org, key, at, creating)?;
+            tx.execute(
+                "INSERT INTO branches(id,organization_id,code,name,timezone,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,timezone=excluded.timezone,
+                 status=excluded.status,updated_at=excluded.updated_at",
+                params![key, org, text(s, "code")?, text(s, "name")?, text(s, "timezone")?, status, created, at],
+            )
+            .map_err(|e| e.to_string())?;
+            if creating {
+                if let Some(loc_id) = optional_id(s, "stockLocationId")? {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO stock_locations(id,organization_id,branch_id,code,name,location_type,status,created_at,updated_at)
+                         VALUES(?1,?2,?3,?4,?5,'branch',?6,?7,?8)",
+                        params![loc_id, org, key, text(s, "code")?, text(s, "name")?, status, created, at],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         _ => {
             // `recipe.item.created` is intentionally left without a v2 reducer because
             // recipe items travel atomically inside `recipe.version.created`.
@@ -788,8 +927,11 @@ fn apply(
         "ingredient.created",
         "ingredient.updated",
         "recipe.version.created",
+        "recipe.status.updated",
         "unit_conversion.updated",
         "supplier.saved",
+        "product.created",
+        "branch.saved",
     ]
     .contains(&event_type);
     let is_branch_transfer = event_type.starts_with("transfer.")

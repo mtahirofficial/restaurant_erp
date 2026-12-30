@@ -27,6 +27,24 @@ function safeInteger(value: bigint, label: string) {
   return Number(value);
 }
 
+export interface ModifierOptionCatalog {
+  id: string;
+  modifierGroupId: string;
+  name: string;
+  priceDeltaMinor: number;
+  sortOrder: number;
+}
+
+export interface ModifierGroupCatalog {
+  id: string;
+  name: string;
+  minSelect: number;
+  maxSelect: number | null;
+  isRequired: boolean;
+  sortOrder: number;
+  modifiers: ModifierOptionCatalog[];
+}
+
 export interface PosVariant {
   id: string;
   productId: string;
@@ -38,6 +56,7 @@ export interface PosVariant {
   productType: string;
   priceMinor: number;
   available: boolean;
+  modifierGroups?: ModifierGroupCatalog[];
 }
 
 export interface PosTable {
@@ -66,7 +85,7 @@ export interface PosOrderSummary {
   invoice_snapshot?: unknown;
   order_number: string;
   order_type: string;
-  status: 'draft' | 'finalized' | 'completed';
+  status: 'draft' | 'finalized' | 'completed' | 'voided';
   dining_table_id: string | null;
   customer_name_snapshot: string | null;
   total_minor: number;
@@ -92,8 +111,8 @@ export async function loadOrderList(
     return result as { orders: PosOrderSummary[]; total: number };
   }
   const db = await initializeLocalDatabase();
-  const where = `o.organization_id=? AND o.branch_id=? AND o.device_id=?
-    AND ((?='all' AND o.status IN ('draft','finalized','completed')) OR
+  const where = `o.organization_id=? AND o.branch_id=?
+    AND ((?='all' AND o.status IN ('draft','finalized','completed','voided')) OR
       (?='draft' AND o.status='draft') OR (?='paid' AND o.status IN ('finalized','completed')))
     AND (?='' OR instr(lower(o.order_number),lower(?))>0 OR
       instr(lower(coalesce(o.customer_name_snapshot,'')),lower(?))>0 OR instr(lower(coalesce(t.table_code,'')),lower(?))>0)`;
@@ -102,7 +121,6 @@ export async function loadOrderList(
   const args = [
     grant.organizationId,
     grant.branchId!,
-    deviceId,
     filter,
     filter,
     filter,
@@ -135,7 +153,12 @@ export interface PosDraftLine {
   taxRateBasisPoints: number;
   taxRateName: string | null;
   notes: string;
-  modifiers: { id: string; name: string; priceDeltaMinor: bigint }[];
+  modifiers: {
+    id: string;
+    modifierId?: string | null;
+    name: string;
+    priceDeltaMinor: bigint;
+  }[];
 }
 
 export interface DraftInput {
@@ -238,6 +261,78 @@ async function loadPosDataLocal(grant: OfflineGrant) {
     [organizationId],
   );
   const products: PosVariant[] = [];
+  const modifierGroupsByProduct = new Map<string, ModifierGroupCatalog[]>();
+  try {
+    const productIds = [...new Set(catalogRows.map((row) => row.product_id))];
+    if (productIds.length > 0) {
+      const slots = productIds.map(() => '?').join(',');
+      const groupRows = await database.select<
+        {
+          product_id: string;
+          group_id: string;
+          group_name: string;
+          min_select: number;
+          max_select: number | null;
+          is_required: number;
+          group_sort_order: number;
+          link_sort_order: number;
+        }[]
+      >(
+        `SELECT pmg.product_id,g.id group_id,g.name group_name,g.min_select,g.max_select,
+          g.is_required,g.sort_order group_sort_order,pmg.sort_order link_sort_order
+         FROM product_modifier_groups pmg
+         JOIN modifier_groups g ON g.organization_id=pmg.organization_id AND g.id=pmg.modifier_group_id
+         WHERE pmg.organization_id=? AND pmg.product_id IN (${slots}) AND g.status='active'
+         ORDER BY pmg.sort_order,g.sort_order,g.name`,
+        [organizationId, ...productIds],
+      );
+      if (groupRows.length > 0) {
+        const groupIds = [...new Set(groupRows.map((row) => row.group_id))];
+        const gSlots = groupIds.map(() => '?').join(',');
+        const optionRows = await database.select<
+          {
+            id: string;
+            modifier_group_id: string;
+            name: string;
+            price_delta_minor: number;
+            sort_order: number;
+          }[]
+        >(
+          `SELECT id,modifier_group_id,name,price_delta_minor,sort_order FROM modifiers
+           WHERE organization_id=? AND modifier_group_id IN (${gSlots}) AND status='active'
+           ORDER BY sort_order,name`,
+          [organizationId, ...groupIds],
+        );
+        const optionsByGroup = new Map<string, ModifierOptionCatalog[]>();
+        for (const opt of optionRows) {
+          const list = optionsByGroup.get(opt.modifier_group_id) ?? [];
+          list.push({
+            id: opt.id,
+            modifierGroupId: opt.modifier_group_id,
+            name: opt.name,
+            priceDeltaMinor: opt.price_delta_minor,
+            sortOrder: opt.sort_order,
+          });
+          optionsByGroup.set(opt.modifier_group_id, list);
+        }
+        for (const row of groupRows) {
+          const list = modifierGroupsByProduct.get(row.product_id) ?? [];
+          list.push({
+            id: row.group_id,
+            name: row.group_name,
+            minSelect: row.min_select,
+            maxSelect: row.max_select,
+            isRequired: row.is_required === 1,
+            sortOrder: row.link_sort_order ?? row.group_sort_order,
+            modifiers: optionsByGroup.get(row.group_id) ?? [],
+          });
+          modifierGroupsByProduct.set(row.product_id, list);
+        }
+      }
+    }
+  } catch {
+    // Pre-027 local databases simply expose no modifier catalog groups.
+  }
   for (const row of catalogRows) {
     let available = row.product_type !== 'prepared';
     if (row.product_type === 'prepared') {
@@ -268,6 +363,7 @@ async function loadPosDataLocal(grant: OfflineGrant) {
       productType: row.product_type,
       priceMinor: row.price_minor,
       available,
+      modifierGroups: modifierGroupsByProduct.get(row.product_id) ?? [],
     });
   }
   const tables = await database.select<
@@ -299,8 +395,8 @@ async function loadPosDataLocal(grant: OfflineGrant) {
     }[]
   >(
     `SELECT id,order_number,order_type,dining_table_id,customer_name_snapshot,total_minor,created_at,updated_at FROM orders
-     WHERE organization_id=? AND branch_id=? AND device_id=? AND status='draft' ORDER BY updated_at DESC LIMIT 20`,
-    [organizationId, branchId, deviceId],
+     WHERE organization_id=? AND branch_id=? AND status='draft' ORDER BY updated_at DESC LIMIT 20`,
+    [organizationId, branchId],
   );
   const finalizedOrders = await database.select<
     {
@@ -318,15 +414,15 @@ async function loadPosDataLocal(grant: OfflineGrant) {
   >(
     `SELECT o.id,i.id invoice_id,o.order_number,o.order_type,o.dining_table_id,o.customer_name_snapshot,o.status,o.total_minor,o.created_at FROM orders o
      LEFT JOIN customer_invoices i ON i.organization_id=o.organization_id AND i.order_id=o.id
-     WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.status IN ('finalized','completed') ORDER BY o.finalized_at DESC LIMIT 10`,
-    [organizationId, branchId, deviceId],
+     WHERE o.organization_id=? AND o.branch_id=? AND o.status IN ('finalized','completed') ORDER BY o.finalized_at DESC LIMIT 10`,
+    [organizationId, branchId],
   );
   const kitchenPrintJobs = await database.select<
     { order_item_id: string; status: string; created_at: string; error_details: string | null }[]
   >(
     `SELECT order_item_id,status,created_at,error_details FROM kitchen_print_jobs
-     WHERE organization_id=? AND branch_id=? AND device_id=? ORDER BY created_at DESC LIMIT 300`,
-    [organizationId, branchId, deviceId],
+     WHERE organization_id=? AND branch_id=? ORDER BY created_at DESC LIMIT 300`,
+    [organizationId, branchId],
   );
   const pending = await database.select<{ count: number }[]>(
     "SELECT COUNT(*) count FROM sync_outbox WHERE organization_id=? AND device_id=? AND sync_status IN ('pending','in_flight','retryable_error')",
@@ -546,7 +642,12 @@ export async function saveDraftOrder(
           taxRateName: line.taxRateName,
           taxRateBasisPoints: line.taxRateBasisPoints,
           notes: line.notes,
-          modifiers: line.modifiers,
+          modifiers: line.modifiers.map((modifier) => ({
+            id: modifier.id,
+            ...(modifier.modifierId ? { modifierId: modifier.modifierId } : {}),
+            name: modifier.name,
+            priceDeltaMinor: safeInteger(modifier.priceDeltaMinor, 'Modifier price'),
+          })),
         })),
       }),
     }).catch(() => null);
@@ -651,6 +752,7 @@ export async function saveDraftOrder(
         taxRateBasisPoints: line.taxRateBasisPoints,
         modifiers: (line.modifiers ?? []).map((modifier) => ({
           id: modifier.id,
+          modifierId: modifier.modifierId ?? null,
           name: modifier.name,
           priceDeltaMinor: safeInteger(modifier.priceDeltaMinor, 'Modifier price'),
         })),
@@ -691,7 +793,12 @@ export async function loadDraft(
           lines: Array<
             Omit<PosDraftLine, 'unitPriceMinor' | 'modifiers'> & {
               unitPriceMinor: number;
-              modifiers: Array<{ id: string; name: string; priceDeltaMinor: number }>;
+              modifiers: Array<{
+                id: string;
+                modifierId?: string | null;
+                name: string;
+                priceDeltaMinor: number;
+              }>;
             }
           >;
         };
@@ -737,11 +844,11 @@ export async function loadDraft(
   >(
     `SELECT id,order_number,order_type,dining_table_id,customer_id,customer_name_snapshot,customer_phone_snapshot,updated_at,
       delivery_address_snapshot,delivery_fee_minor,discount_minor FROM orders
-     WHERE organization_id=? AND branch_id=? AND device_id=? AND status='draft' AND id=?`,
-    [grant.organizationId, grant.branchId, deviceId, orderId],
+     WHERE organization_id=? AND branch_id=? AND status='draft' AND id=?`,
+    [grant.organizationId, grant.branchId, orderId],
   );
   const order = orders[0];
-  if (!order) throw new Error('Draft order was not found on this device.');
+  if (!order) throw new Error('Draft order was not found in this branch.');
   const customer = order.customer_id
     ? ((
         await database.select<PosCustomer[]>(
@@ -777,12 +884,23 @@ export async function loadDraft(
     'SELECT id,product_variant_id,product_name_snapshot,variant_name_snapshot,quantity,unit_price_minor,notes,tax_rate_basis_points,tax_rate_name_snapshot FROM order_items WHERE organization_id=? AND order_id=? ORDER BY created_at,id',
     [grant.organizationId, order.id],
   );
+  const modCols = await database.select<{ name: string }[]>(
+    'PRAGMA table_info(order_item_modifiers)',
+  );
+  const hasModId = modCols.some((col) => col.name === 'modifier_id');
   const lines: PosDraftLine[] = [];
   for (const row of rows) {
     const modifiers = await database.select<
-      { id: string; name_snapshot: string; price_delta_minor: number }[]
+      {
+        id: string;
+        modifier_id?: string | null;
+        name_snapshot: string;
+        price_delta_minor: number;
+      }[]
     >(
-      'SELECT id,name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?',
+      hasModId
+        ? 'SELECT id,modifier_id,name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?'
+        : 'SELECT id,name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?',
       [grant.organizationId, row.id],
     );
     lines.push({
@@ -797,6 +915,7 @@ export async function loadDraft(
       notes: row.notes ?? '',
       modifiers: modifiers.map((modifier) => ({
         id: modifier.id,
+        modifierId: hasModId ? (modifier.modifier_id ?? null) : null,
         name: modifier.name_snapshot,
         priceDeltaMinor: BigInt(modifier.price_delta_minor),
       })),
@@ -812,12 +931,115 @@ export async function loadDraft(
       customer,
       deliveryRecipient: delivery?.recipient_name ?? '',
       deliveryPhone: delivery?.recipient_phone ?? order.customer_phone_snapshot ?? '',
-      deliveryAddress: delivery?.address ?? '',
+      deliveryAddress: delivery?.address ?? order.delivery_address_snapshot ?? '',
       deliveryFeeMinor: BigInt(order.delivery_fee_minor),
       discountMinor: BigInt(order.discount_minor),
       taxRate: null,
       lines,
     } satisfies DraftInput,
+  };
+}
+
+export async function loadOrderDetail(
+  grant: OfflineGrant,
+  orderId: string,
+  accessToken: string | null = null,
+): Promise<
+  | {
+      kind: 'finalized';
+      status: 'finalized' | 'completed' | 'voided';
+      paymentStatus: string;
+      invoiceId: string;
+      invoiceNumber: string;
+      snapshot: unknown;
+      completedByUserId: string | null;
+      completedByName: string | null;
+    }
+  | {
+      kind: 'order';
+      status: 'finalized' | 'completed' | 'voided';
+      paymentStatus: string;
+      completedByUserId: string | null;
+      completedByName: string | null;
+    }
+  | null
+> {
+  assertPermission(grant, 'pos.access');
+  if (navigator.onLine && accessToken) {
+    const response = await fetch(`${apiUrl}/api/pos/orders/${encodeURIComponent(orderId)}`, {
+      headers: { authorization: `Bearer ${accessToken}` },
+    }).catch(() => null);
+    if (response?.ok) {
+      const body = (await response.json().catch(() => null)) as {
+        kind?: string;
+        status?: 'finalized' | 'completed' | 'voided';
+        paymentStatus?: string;
+        invoiceId?: string;
+        invoiceNumber?: string;
+        snapshot?: unknown;
+        completedByUserId?: string | null;
+        completedByName?: string | null;
+      } | null;
+      if (body?.kind === 'finalized' && body.invoiceId && body.invoiceNumber) {
+        return {
+          kind: 'finalized',
+          status: body.status ?? 'completed',
+          paymentStatus: body.paymentStatus ?? 'paid',
+          invoiceId: body.invoiceId,
+          invoiceNumber: body.invoiceNumber,
+          snapshot: body.snapshot,
+          completedByUserId: body.completedByUserId ?? null,
+          completedByName: body.completedByName ?? null,
+        };
+      }
+      if (body?.kind === 'order' && body.status) {
+        return {
+          kind: 'order',
+          status: body.status,
+          paymentStatus: body.paymentStatus ?? 'paid',
+          completedByUserId: body.completedByUserId ?? null,
+          completedByName: body.completedByName ?? null,
+        };
+      }
+      return null;
+    }
+  }
+  const database = await initializeLocalDatabase();
+  const rows = await database.select<
+    {
+      status: 'finalized' | 'completed' | 'voided';
+      payment_status: string;
+      invoice_id: string | null;
+      invoice_number: string | null;
+      invoice_snapshot: string | null;
+    }[]
+  >(
+    `SELECT o.status,o.payment_status,i.id invoice_id,i.invoice_number,i.invoice_snapshot
+     FROM orders o
+     LEFT JOIN customer_invoices i ON i.organization_id=o.organization_id AND i.order_id=o.id
+     WHERE o.organization_id=? AND o.branch_id=? AND o.id=? AND o.status IN ('finalized','completed','voided')`,
+    [grant.organizationId, grant.branchId, orderId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  if (row.invoice_id && row.invoice_number) {
+    return {
+      kind: 'finalized',
+      status: row.status,
+      paymentStatus: row.payment_status,
+      invoiceId: row.invoice_id,
+      invoiceNumber: row.invoice_number,
+      snapshot: row.invoice_snapshot ? JSON.parse(row.invoice_snapshot) : null,
+      completedByUserId: null,
+      completedByName: null,
+    };
+  }
+  return {
+    kind: 'order',
+    status: row.status,
+    paymentStatus: row.payment_status,
+    completedByUserId: null,
+    completedByName: null,
   };
 }
 
@@ -844,11 +1066,11 @@ export async function loadPaidOrderLocal(grant: OfflineGrant, orderId: string) {
   >(
     `SELECT id,order_number,order_type,dining_table_id,customer_id,customer_name_snapshot,customer_phone_snapshot,
       delivery_address_snapshot,delivery_fee_minor,discount_minor,subtotal_minor,tax_minor,total_minor,updated_at FROM orders
-     WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? AND status IN ('finalized','completed') AND payment_status='paid'`,
-    [grant.organizationId, grant.branchId, deviceId, orderId],
+     WHERE organization_id=? AND branch_id=? AND id=? AND status IN ('finalized','completed','voided') AND payment_status IN ('paid','refunded')`,
+    [grant.organizationId, grant.branchId, orderId],
   );
   const order = orders[0];
-  if (!order) throw new Error('Paid order was not found on this POS device.');
+  if (!order) throw new Error('Paid order was not found in this branch.');
   const customer = order.customer_id
     ? ((
         await database.select<PosCustomer[]>(
@@ -882,12 +1104,23 @@ export async function loadPaidOrderLocal(grant: OfflineGrant, orderId: string) {
      FROM order_items WHERE organization_id=? AND order_id=? ORDER BY created_at,id`,
     [grant.organizationId, orderId],
   );
+  const modCols = await database.select<{ name: string }[]>(
+    'PRAGMA table_info(order_item_modifiers)',
+  );
+  const hasModId = modCols.some((col) => col.name === 'modifier_id');
   const lines: PosDraftLine[] = [];
   for (const row of rows) {
     const modifiers = await database.select<
-      { id: string; name_snapshot: string; price_delta_minor: number }[]
+      {
+        id: string;
+        modifier_id?: string | null;
+        name_snapshot: string;
+        price_delta_minor: number;
+      }[]
     >(
-      'SELECT id,name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?',
+      hasModId
+        ? 'SELECT id,modifier_id,name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?'
+        : 'SELECT id,name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=?',
       [grant.organizationId, row.id],
     );
     lines.push({
@@ -902,6 +1135,7 @@ export async function loadPaidOrderLocal(grant: OfflineGrant, orderId: string) {
       notes: row.notes ?? '',
       modifiers: modifiers.map((modifier) => ({
         id: modifier.id,
+        modifierId: hasModId ? (modifier.modifier_id ?? null) : null,
         name: modifier.name_snapshot,
         priceDeltaMinor: BigInt(modifier.price_delta_minor),
       })),
@@ -1026,6 +1260,19 @@ export async function finalizeOrder(
                   discountMinor: minor(row.discountMinor),
                   taxMinor: minor(row.taxMinor),
                   taxName: row.taxRateName == null ? null : String(row.taxRateName),
+                  ...(Array.isArray(row.modifiers) && row.modifiers.length
+                    ? {
+                        modifiers: row.modifiers.map((mod) => {
+                          const entry = mod as Record<string, unknown>;
+                          return {
+                            name: String(entry.name ?? entry.nameSnapshot ?? ''),
+                            ...(entry.priceDeltaMinor != null
+                              ? { priceDeltaMinor: minor(entry.priceDeltaMinor) }
+                              : {}),
+                          };
+                        }),
+                      }
+                    : {}),
                 };
               })
             : [],
@@ -1197,20 +1444,29 @@ export async function completePaidOrder(
   }
 }
 
-export async function voidOrder(grant: OfflineGrant, orderId: string) {
+export async function voidOrder(grant: OfflineGrant, orderId: string, reason = '') {
   assertPermission(grant, 'pos.order.void');
+  const trimmedReason = reason.trim().slice(0, 500);
+  if (!trimmedReason) throw new Error('A void / refund reason is required.');
   const database = await initializeLocalDatabase();
   const orders = await database.select<{ id: string }[]>(
-    `SELECT id FROM orders WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? AND status='finalized' AND payment_status='paid'`,
+    `SELECT id FROM orders WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? AND status IN ('finalized','completed') AND payment_status='paid'`,
     [grant.organizationId, grant.branchId, deviceId, orderId],
   );
-  if (!orders.length) throw new Error('Only a paid, finalized order on this POS can be voided.');
+  if (!orders.length)
+    throw new Error('Only a paid, finalized or completed order on this POS can be voided.');
   const payments = await database.select<{ id: string; amount_minor: number; method: string }[]>(
     `SELECT id,amount_minor,method FROM order_payments WHERE organization_id=? AND order_id=? AND status='paid' ORDER BY id`,
     [grant.organizationId, orderId],
   );
   if (!payments.length) throw new Error('The order has no refundable payment records.');
   const at = now();
+  const auditId = id();
+  await database.execute(
+    `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
+     VALUES(?,?,?,'order.voided','order',?,?,?,?,?)`,
+    [auditId, grant.organizationId, grant.userId, orderId, trimmedReason, at, at, at],
+  );
   try {
     await database.execute(
       'INSERT INTO order_void_requests(id,organization_id,order_id,user_id,refunds_json,created_at) VALUES(?,?,?,?,?,?)',
@@ -1231,10 +1487,39 @@ export async function voidOrder(grant: OfflineGrant, orderId: string) {
       ],
     );
   } catch (error) {
+    await database.execute('DELETE FROM audit_logs WHERE id=?', [auditId]).catch(() => undefined);
     if (error instanceof Error && error.message.includes('ORDER_NOT_VOIDABLE'))
       throw new Error('This order is no longer eligible for a void.');
     throw error;
   }
+}
+
+export async function voidCloudOrder(
+  grant: OfflineGrant,
+  accessToken: string,
+  orderId: string,
+  reason: string,
+) {
+  assertPermission(grant, 'pos.order.void');
+  const trimmedReason = reason.trim().slice(0, 500);
+  if (!trimmedReason) throw new Error('A void / refund reason is required.');
+  const response = await fetch(`${apiUrl}/api/pos/orders/${encodeURIComponent(orderId)}/void`, {
+    method: 'POST',
+    credentials: 'omit',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ branchId: grant.branchId, reason: trimmedReason }),
+  });
+  const body = (await response.json().catch(() => null)) as {
+    alreadyVoided?: boolean;
+    error?: { message?: string };
+  } | null;
+  if (!response.ok) {
+    throw new Error(body?.error?.message ?? 'Order could not be voided in the cloud.');
+  }
+  return body;
 }
 
 export function calculateDraftTotals(input: DraftInput) {

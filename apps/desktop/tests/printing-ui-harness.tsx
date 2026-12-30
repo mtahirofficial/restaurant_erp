@@ -19,7 +19,6 @@ const grant = {
 createRoot(document.getElementById('root')!).render(
   <PrintingApp
     grant={grant}
-    onBack={() => state.printingCheck.actions.push('back')}
     onPrintKitchen={async (order, item) => {
       state.printingCheck.actions.push(`kitchen:${order}:${item}`);
     }}

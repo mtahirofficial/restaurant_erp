@@ -7,6 +7,7 @@ import {
   weightedAverageCost,
 } from '@restaurant/business-logic';
 import { createRecordId } from './ids.js';
+import { publishWebSyncEvent, webOriginDeviceId } from '../sync/web-publish.js';
 
 const paisaValue = (quantityMicros: bigint, costMicros: bigint) =>
   roundHalfUp(quantityMicros * costMicros, 1_000_000_000_000n);
@@ -22,6 +23,7 @@ interface MysqlTransferPlan {
 async function insertMysqlMovement(
   connection: Awaited<ReturnType<Pool['getConnection']>>,
   input: {
+    id?: string;
     organizationId: string;
     locationId: string;
     ingredientId: string;
@@ -36,7 +38,7 @@ async function insertMysqlMovement(
     `INSERT INTO stock_movements(id,organization_id,location_id,ingredient_id,quantity_delta,unit_cost_paisa,
     source_type,source_id,occurred_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
     [
-      createRecordId(),
+      input.id ?? createRecordId(),
       input.organizationId,
       input.locationId,
       input.ingredientId,
@@ -187,10 +189,12 @@ export async function adjustMysqlStock(
       throw new Error('Stock adjustment location is outside the authorized branch');
 
     const [ingredients] = await connection.query(
-      'SELECT id,is_active FROM ingredients WHERE organization_id=? AND id=? FOR UPDATE',
+      'SELECT id,base_unit_id,is_active FROM ingredients WHERE organization_id=? AND id=? FOR UPDATE',
       [input.organizationId, input.ingredientId],
     );
-    const ingredient = (ingredients as Array<{ id: string; is_active: number }>)[0];
+    const ingredient = (
+      ingredients as Array<{ id: string; base_unit_id: string; is_active: number }>
+    )[0];
     if (!ingredient || Number(ingredient.is_active) !== 1)
       throw new Error('Ingredient is not active in this organization');
 
@@ -295,6 +299,7 @@ export async function adjustMysqlStock(
       ],
     );
     await insertMysqlMovement(connection, {
+      id: movementId,
       organizationId: input.organizationId,
       locationId: input.locationId,
       ingredientId: input.ingredientId,
@@ -304,11 +309,13 @@ export async function adjustMysqlStock(
       sourceType: 'adjustment',
       now: at,
     });
+    const auditId = createRecordId();
+    const valueChange = delta > 0n ? valueDelta : -valueDelta;
     await connection.query(
       `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
        VALUES(?,?,?,?,?,?,?,?,?,?)`,
       [
-        createRecordId(),
+        auditId,
         input.organizationId,
         input.actorUserId,
         'inventory.adjustment',
@@ -322,7 +329,7 @@ export async function adjustMysqlStock(
           ingredientId: input.ingredientId,
           quantityDelta: formatScaledDecimal(delta),
           unitCostPaisa: formatScaledDecimal(movementCost),
-          inventoryValueChangeMinor: (delta > 0n ? valueDelta : -valueDelta).toString(),
+          inventoryValueChangeMinor: valueChange.toString(),
           reason: input.reason,
           notes: input.notes || null,
         }),
@@ -331,6 +338,49 @@ export async function adjustMysqlStock(
         at,
       ],
     );
+    await publishWebSyncEvent(connection, {
+      id: adjustmentId,
+      organizationId: input.organizationId,
+      branchId: input.branchId,
+      actorUserId: input.actorUserId,
+      eventType: 'inventory.adjustment',
+      aggregateType: 'stock_adjustment',
+      aggregateId: adjustmentId,
+      occurredAt: at,
+      payload: {
+        contractVersion: 2,
+        organizationId: input.organizationId,
+        branchId: input.branchId,
+        deviceId: webOriginDeviceId(input.organizationId, input.branchId),
+        sourceTransactionId: adjustmentId,
+        eventId: adjustmentId,
+        idempotencyKey: adjustmentId,
+        occurredAt: at.toISOString(),
+        operationId: adjustmentId,
+        operationType: 'adjustment',
+        stockLocationId: input.locationId,
+        ingredientId: input.ingredientId,
+        baseUnitId: String(ingredient.base_unit_id),
+        direction: input.direction,
+        quantityBeforeScaled: Number(oldQuantity),
+        requestedQuantityDeltaScaled: Number(delta),
+        quantityDeltaScaled: Number(delta),
+        quantityAfterScaled: Number(newQuantity),
+        quantityScaled: Number(quantity),
+        unitCostScaled: Number(movementCost),
+        inventoryValueBeforeMinor: Number(oldValue),
+        inventoryValueAfterMinor: Number(newValue),
+        inventoryValueChangeMinor: Number(valueChange),
+        wacBeforeScaled: Number(oldCost),
+        wacAfterScaled: Number(newCost),
+        movementId,
+        reason: input.reason,
+        notes: input.notes || null,
+        actorUserId: input.actorUserId,
+        auditId,
+        dependsOnEventId: null,
+      },
+    });
     await connection.commit();
     return {
       adjustmentId,

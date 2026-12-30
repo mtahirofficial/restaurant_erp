@@ -1,6 +1,7 @@
 import mysql, { type Pool } from 'mysql2/promise';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { detectMysqlEngine, strictSqlModeForEngine, type MysqlEngine } from './mysql-engine.js';
 
 let pool: Pool | undefined;
 
@@ -84,9 +85,93 @@ export function buildMysqlPoolOptions(env: NodeJS.ProcessEnv = process.env): mys
   };
 }
 
+interface CallbackConnection {
+  query(sql: string, callback: (err: Error | null, rows?: unknown) => void): void;
+  query(
+    sql: string,
+    values: unknown[],
+    callback: (err: Error | null, rows?: unknown) => void,
+  ): void;
+  destroy: () => void;
+}
+
+interface CallbackPool {
+  config?: { resetOnRelease?: boolean };
+  getConnection: (cb: (err: Error | null, connection?: CallbackConnection) => void) => void;
+}
+
+const initializedPools = new WeakSet<object>();
+
+/**
+ * Ensures every newly opened physical connection runs SELECT VERSION() and
+ * applies the engine-appropriate strict SESSION sql_mode before any caller
+ * query, transaction, or migration statement can execute on that connection.
+ */
+export function attachStrictSqlMode(promisePool: Pool): Pool {
+  const corePool = (promisePool as unknown as { pool?: CallbackPool }).pool;
+  if (!corePool || typeof corePool.getConnection !== 'function') {
+    throw new MysqlConfigurationError(
+      'Unable to attach strict SQL mode initializer: unexpected mysql2 pool instance.',
+    );
+  }
+  if (initializedPools.has(corePool)) return promisePool;
+  initializedPools.add(corePool);
+
+  const initializedConnections = new WeakSet<object>();
+  const resetOnRelease = Boolean(corePool.config?.resetOnRelease);
+  const originalGetConnection = corePool.getConnection.bind(corePool);
+
+  corePool.getConnection = (cb) => {
+    originalGetConnection((err, conn) => {
+      if (err || !conn) {
+        cb(err, conn);
+        return;
+      }
+      if (!resetOnRelease && initializedConnections.has(conn)) {
+        cb(null, conn);
+        return;
+      }
+      conn.query('SELECT VERSION() AS version', (versionErr, rows) => {
+        if (versionErr) {
+          conn.destroy();
+          cb(versionErr);
+          return;
+        }
+        let engine: MysqlEngine;
+        try {
+          const rawVersion = Array.isArray(rows)
+            ? (rows[0] as { version?: unknown } | undefined)?.version
+            : undefined;
+          engine = detectMysqlEngine(rawVersion);
+        } catch (detectErr) {
+          conn.destroy();
+          cb(detectErr instanceof Error ? detectErr : new Error(String(detectErr)));
+          return;
+        }
+        const sqlMode = strictSqlModeForEngine(engine);
+        conn.query('SET SESSION sql_mode = ?', [sqlMode], (modeErr) => {
+          if (modeErr) {
+            conn.destroy();
+            cb(modeErr);
+            return;
+          }
+          if (!resetOnRelease) initializedConnections.add(conn);
+          cb(null, conn);
+        });
+      });
+    });
+  };
+
+  return promisePool;
+}
+
+export function createMysqlPool(options: mysql.PoolOptions): Pool {
+  return attachStrictSqlMode(mysql.createPool(options));
+}
+
 export function getMysqlPool(): Pool {
   if (pool) return pool;
-  pool = mysql.createPool(buildMysqlPoolOptions(process.env));
+  pool = createMysqlPool(buildMysqlPoolOptions(process.env));
   return pool;
 }
 

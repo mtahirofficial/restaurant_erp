@@ -578,7 +578,7 @@ test('printed draft items and existing modifiers are protected during edits', as
         tableId: table1,
         items: [{ id: item1, variantId: variant1, quantity: 1, unitPriceMinor: 50000 }],
       }),
-      (err: unknown) => err instanceof PosDraftError && err.code === 'MODIFIERS_NOT_CONFIGURED',
+      (err: unknown) => err instanceof PosDraftError && err.code === 'PRINTED_DRAFT_ITEM',
     );
   } finally {
     db.close();
@@ -936,6 +936,89 @@ test('kitchen_print purpose allows Delivery drafts without address while regular
     });
     assert.equal(takeawaySaved.orderId, takeawayOrderId);
     assert.equal(balance(db), startBalance);
+  } finally {
+    db.close();
+  }
+});
+
+test('desktop strictDevice session can view and edit same-branch web drafts (device_id NULL) while peer-device drafts stay isolated', async () => {
+  const { db, pool } = fixture();
+  try {
+    const webOrderId = '76000000-0000-4000-8000-000000000076';
+    const webItem1 = '77000000-0000-4000-8000-000000000077';
+    const webItem2 = '78000000-0000-4000-8000-000000000078';
+
+    await savePosDraft(pool, webScope, {
+      orderId: webOrderId,
+      orderType: 'delivery',
+      purpose: 'kitchen_print',
+      items: [
+        {
+          id: webItem1,
+          variantId: variant1,
+          quantity: 1,
+          unitPriceMinor: 50000,
+        },
+      ],
+    });
+    const deviceScope: SavePosDraftScope = {
+      ...webScope,
+      deviceId: device,
+      strictDevice: true,
+      source: 'device',
+    };
+    // Branch-scoped loadDraft (deviceId: null) opens the Web draft.
+    const loadedByDesktop = await loadPosDraft(pool, {
+      organizationId: org,
+      branchId: branch,
+      deviceId: null,
+      orderId: webOrderId,
+    });
+    assert.equal(loadedByDesktop?.input.orderId, webOrderId);
+    assert.equal(loadedByDesktop?.deviceId, null);
+
+    // Desktop POS device can update the same-branch Web draft without reassigning device_id.
+    const edited = await savePosDraft(pool, deviceScope, {
+      orderId: webOrderId,
+      orderType: 'delivery',
+      purpose: 'kitchen_print',
+      items: [
+        {
+          id: webItem1,
+          variantId: variant1,
+          quantity: 2,
+          unitPriceMinor: 50000,
+          notes: 'Less ice',
+        },
+        {
+          id: webItem2,
+          variantId: variant2,
+          quantity: 1,
+          unitPriceMinor: 20000,
+        },
+      ],
+    });
+    assert.equal(edited.totals.totalMinor, 120000);
+    const stored = db
+      .prepare('SELECT device_id,checkout_channel FROM orders WHERE id=?')
+      .get(webOrderId) as { device_id: string | null; checkout_channel: string };
+    assert.equal(stored.device_id, null);
+    assert.equal(stored.checkout_channel, 'web');
+
+    // Cross-branch POS device is still blocked.
+    await assert.rejects(
+      savePosDraft(
+        pool,
+        { ...deviceScope, branchId: otherBranch },
+        {
+          orderId: webOrderId,
+          orderType: 'delivery',
+          purpose: 'kitchen_print',
+          items: [{ id: webItem1, variantId: variant1, quantity: 1, unitPriceMinor: 50000 }],
+        },
+      ),
+      (err: unknown) => err instanceof PosDraftError && err.code === 'BRANCH_DENIED',
+    );
   } finally {
     db.close();
   }

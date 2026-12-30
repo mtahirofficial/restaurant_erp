@@ -20,6 +20,10 @@ import { loadPosRequirements, isPosProductAvailable } from './catalog-availabili
 import { loadPosDraft } from './load-draft.js';
 import { PosDraftError, savePosDraft } from './save-draft.js';
 import { webCheckoutRouter } from './web-checkout-routes.js';
+import { resolveDisplayRestaurantName } from './web-kitchen-print.js';
+import { loadModifierGroupsForProducts } from './modifiers.js';
+import { voidPosOrder, VoidOrderError } from './void-order.js';
+import { publishWebSyncEvent, webOriginDeviceId } from '../sync/web-publish.js';
 
 export const posRouter = Router();
 posRouter.use('/web', webCheckoutRouter);
@@ -236,11 +240,12 @@ posRouter.post(
          VALUES(?,?,?,?,?,?,1,?,?)`,
         [id, auth.org, code, name, unitId, unitId, at, at],
       );
+      const auditId = uuid();
       await connection.query(
         `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
          VALUES(?,?,?,?,?,?,?,?,?,?)`,
         [
-          uuid(),
+          auditId,
           auth.org,
           auth.sub,
           'ingredient.created',
@@ -252,6 +257,49 @@ posRouter.post(
           at,
         ],
       );
+      if (auth.branch) {
+        const eventId = uuid();
+        const atIso = at.toISOString();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: auth.org,
+          branchId: auth.branch,
+          actorUserId: auth.sub,
+          eventType: 'ingredient.created',
+          aggregateType: 'ingredient',
+          aggregateId: id,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: auth.org,
+            branchId: auth.branch,
+            deviceId: webOriginDeviceId(auth.org, auth.branch),
+            sourceTransactionId: id,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: atIso,
+            entityType: 'ingredient',
+            entityId: id,
+            operation: 'created',
+            actorUserId: auth.sub,
+            auditId,
+            dependsOnEventIds: [],
+            snapshot: {
+              id,
+              code,
+              name,
+              baseUnitId: unitId,
+              purchaseUnitId: unitId,
+              description: null,
+              minimumStockScaled: 0,
+              reorderLevelScaled: 0,
+              active: true,
+              createdAt: atIso,
+              updatedAt: atIso,
+            },
+          },
+        });
+      }
       await connection.commit();
       return response.status(201).json({ ingredient: { id, unitId } });
     } catch (error) {
@@ -357,7 +405,7 @@ posRouter.post(
       const [alreadyRows] = await pool.query<RowDataPacket[]>(
         `SELECT i.id invoice_id,i.invoice_number FROM orders o JOIN customer_invoices i
           ON i.organization_id=o.organization_id AND i.order_id=o.id
-         WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.id=? AND o.status IN ('finalized','completed')`,
+         WHERE o.organization_id=? AND o.branch_id=? AND (o.device_id IS NULL OR o.device_id=?) AND o.id=? AND o.status IN ('finalized','completed')`,
         [auth.org, auth.branch, auth.device, orderId],
       );
       if (alreadyRows[0])
@@ -376,14 +424,17 @@ posRouter.post(
           locationId,
           orderId,
         },
-        async (connection, at) => {
+        async (connection, at, committedInventory) => {
           const [orderRows] = await connection.query<RowDataPacket[]>(
-            `SELECT o.order_number,o.order_type,o.dining_table_id,o.customer_name_snapshot,o.customer_phone_snapshot,
+            `SELECT o.order_number,o.order_type,o.customer_id,o.dining_table_id,o.customer_name_snapshot,o.customer_phone_snapshot,
              delivery_address_snapshot,delivery_recipient_name,delivery_fee_minor,discount_minor,
              subtotal_minor,tax_minor,total_minor,org.currency_code,
-             COALESCE((SELECT value FROM branch_settings WHERE organization_id=org.id AND branch_id=o.branch_id AND setting_key='business_name'),
-               (SELECT value FROM system_settings WHERE organization_id=org.id AND setting_key='business_name'),
-               (SELECT value FROM branch_settings WHERE organization_id=org.id AND branch_id=o.branch_id AND setting_key='restaurant_name'),'Ibrahim and Muaaz Restaurant') restaurant_name,
+             COALESCE(
+               (SELECT NULLIF(TRIM(value),'') FROM branch_settings WHERE organization_id=org.id AND branch_id=o.branch_id AND setting_key='business_name' LIMIT 1),
+               (SELECT NULLIF(TRIM(value),'') FROM system_settings WHERE organization_id=org.id AND setting_key='business_name' LIMIT 1),
+               (SELECT NULLIF(TRIM(value),'') FROM branch_settings WHERE organization_id=org.id AND branch_id=o.branch_id AND setting_key='restaurant_name' LIMIT 1),
+               NULLIF(TRIM(org.name),'')
+             ) restaurant_name,
              (SELECT name FROM branches WHERE organization_id=o.organization_id AND id=o.branch_id) branch_name,
              (SELECT value FROM branch_settings WHERE organization_id=org.id AND branch_id=o.branch_id AND setting_key='address') branch_address,
              (SELECT value FROM branch_settings WHERE organization_id=org.id AND branch_id=o.branch_id AND setting_key='phone') branch_phone,
@@ -391,7 +442,7 @@ posRouter.post(
              (SELECT table_code FROM dining_tables WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND id=o.dining_table_id) table_code,
              (SELECT display_name FROM users WHERE organization_id=o.organization_id AND id=?) cashier_name
              FROM orders o JOIN organizations org ON org.id=o.organization_id
-             WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.id=? FOR UPDATE`,
+             WHERE o.organization_id=? AND o.branch_id=? AND (o.device_id IS NULL OR o.device_id=?) AND o.id=? FOR UPDATE`,
             [auth.sub, auth.org, auth.branch, auth.device, orderId],
           );
           const order = orderRows[0];
@@ -442,6 +493,33 @@ posRouter.post(
               paidAt: issuedAt.toISOString(),
             });
           }
+          const [modRows] = await connection.query<RowDataPacket[]>(
+            `SELECT m.id,m.order_item_id,m.name_snapshot,m.price_delta_minor
+             FROM order_item_modifiers m
+             JOIN order_items oi ON oi.organization_id=m.organization_id AND oi.id=m.order_item_id
+             WHERE m.organization_id=? AND oi.order_id=? ORDER BY m.created_at,m.id`,
+            [auth.org, orderId],
+          );
+          const modsByItem = new Map<
+            string,
+            Array<{ id: string; nameSnapshot: string; priceDeltaMinor: number }>
+          >();
+          for (const mod of modRows) {
+            const key = String(mod.order_item_id);
+            const list = modsByItem.get(key) ?? [];
+            list.push({
+              id: String(mod.id),
+              nameSnapshot: String(mod.name_snapshot),
+              priceDeltaMinor: Number(BigInt(String(mod.price_delta_minor ?? 0))),
+            });
+            modsByItem.set(key, list);
+          }
+          const resolvedRestaurantName = resolveDisplayRestaurantName(order, {
+            organizationId: auth.org,
+            branchId: auth.branch!,
+            orderId,
+            contextLabel: 'POS invoice',
+          });
           const invoiceSnapshot = {
             organizationId: auth.org,
             branchId: auth.branch,
@@ -481,10 +559,15 @@ posRouter.post(
               taxRateBasisPoints: Number(item.tax_rate_basis_points),
               taxRateName: item.tax_rate_name_snapshot ? String(item.tax_rate_name_snapshot) : null,
               notes: item.notes ? String(item.notes) : null,
+              modifiers: (modsByItem.get(String(item.id)) ?? []).map((mod) => ({
+                id: mod.id,
+                name: mod.nameSnapshot,
+                priceDeltaMinor: String(mod.priceDeltaMinor),
+              })),
             })),
             payments: paymentSnapshots,
             cashierId: auth.sub,
-            restaurantName: String(order.restaurant_name ?? ''),
+            restaurantName: resolvedRestaurantName,
             branchName: String(order.branch_name ?? ''),
             branchAddress: order.branch_address ? String(order.branch_address) : null,
             branchPhone: order.branch_phone ? String(order.branch_phone) : null,
@@ -539,6 +622,162 @@ posRouter.post(
               issuedAt,
             ],
           );
+          const originDeviceId = webOriginDeviceId(auth.org, auth.branch!);
+          const occurredIso = issuedAt.toISOString();
+          const finalizedEventId = uuid();
+          const invoiceEventId = uuid();
+          const syncItems = itemRows.map((item) => ({
+            id: String(item.id),
+            productVariantId: String(item.product_variant_id),
+            skuSnapshot: String(item.sku_snapshot ?? ''),
+            productNameSnapshot: String(item.product_name_snapshot ?? ''),
+            variantNameSnapshot: String(item.variant_name_snapshot ?? ''),
+            quantity: Number(item.quantity),
+            unitPriceMinor: safeMinor(item.unit_price_minor),
+            lineTotalMinor: safeMinor(item.line_total_minor),
+            discountMinor: safeMinor(item.line_discount_minor),
+            taxMinor: safeMinor(item.tax_minor),
+            taxRateBasisPoints: Number(item.tax_rate_basis_points),
+            taxRateNameSnapshot: item.tax_rate_name_snapshot
+              ? String(item.tax_rate_name_snapshot)
+              : null,
+            notes: item.notes ? String(item.notes) : null,
+            modifiers: modsByItem.get(String(item.id)) ?? [],
+          }));
+          const syncPayments = paymentSnapshots.map((p) => ({
+            id: p.id,
+            amountMinor: safeMinor(BigInt(p.amountMinor)),
+            method: p.method,
+            status: 'paid',
+            paidAt: p.paidAt,
+            tenderedMinor: safeMinor(BigInt(p.tenderedMinor)),
+            changeMinor: safeMinor(BigInt(p.changeMinor)),
+          }));
+          await publishWebSyncEvent(connection, {
+            id: finalizedEventId,
+            organizationId: auth.org,
+            branchId: auth.branch!,
+            actorUserId: auth.sub,
+            eventType: 'order.finalized',
+            aggregateType: 'order',
+            aggregateId: orderId,
+            occurredAt: issuedAt,
+            payload: {
+              contractVersion: 2,
+              organizationId: auth.org,
+              branchId: auth.branch!,
+              deviceId: originDeviceId,
+              sourceTransactionId: orderId,
+              eventId: finalizedEventId,
+              idempotencyKey: finalizedEventId,
+              finalizedAt: occurredIso,
+              orderNumber: String(order.order_number),
+              orderType: String(order.order_type),
+              customerId: order.customer_id ? String(order.customer_id) : null,
+              tableId: order.dining_table_id ? String(order.dining_table_id) : null,
+              stockLocationId: locationId,
+              createdBy: auth.sub,
+              actorUserId: auth.sub,
+              paymentStatus: 'paid',
+              customerNameSnapshot: order.customer_name_snapshot
+                ? String(order.customer_name_snapshot)
+                : null,
+              customerPhoneSnapshot: order.customer_phone_snapshot
+                ? String(order.customer_phone_snapshot)
+                : null,
+              deliveryAddressSnapshot: order.delivery_address_snapshot
+                ? String(order.delivery_address_snapshot)
+                : null,
+              subtotalMinor: safeMinor(order.subtotal_minor),
+              discountMinor: safeMinor(order.discount_minor),
+              taxMinor: safeMinor(order.tax_minor),
+              deliveryFeeMinor: safeMinor(order.delivery_fee_minor),
+              serviceChargeMinor: 0,
+              totalMinor: safeMinor(order.total_minor),
+              currencyCode: String(order.currency_code ?? 'PKR'),
+              ...(String(order.order_type) === 'delivery'
+                ? {
+                    delivery: {
+                      address: String(order.delivery_address_snapshot ?? ''),
+                      recipientName: String(order.delivery_recipient_name ?? ''),
+                      recipientPhone: String(order.customer_phone_snapshot ?? ''),
+                      deliveryFeeMinor: safeMinor(order.delivery_fee_minor),
+                      status: 'pending',
+                    },
+                  }
+                : {}),
+              items: syncItems,
+              payments: syncPayments,
+              recipeSnapshots: committedInventory.recipeSnapshots,
+              inventoryMovements: committedInventory.inventoryMovements,
+              inventoryResults: committedInventory.inventoryResults,
+              invoice: {
+                id: invoiceId,
+                invoiceNumber,
+                totalMinor: safeMinor(order.total_minor),
+                issuedAt: occurredIso,
+              },
+            },
+          });
+          await publishWebSyncEvent(connection, {
+            id: invoiceEventId,
+            organizationId: auth.org,
+            branchId: auth.branch!,
+            actorUserId: auth.sub,
+            eventType: 'invoice.issued',
+            aggregateType: 'customer_invoice',
+            aggregateId: invoiceId,
+            occurredAt: issuedAt,
+            payload: {
+              contractVersion: 2,
+              organizationId: auth.org,
+              branchId: auth.branch!,
+              deviceId: originDeviceId,
+              sourceTransactionId: orderId,
+              eventId: invoiceEventId,
+              idempotencyKey: invoiceEventId,
+              invoiceId,
+              invoiceNumber,
+              issuedAt: occurredIso,
+              totalMinor: safeMinor(order.total_minor),
+              dependsOnEventId: finalizedEventId,
+              order: {
+                id: orderId,
+                orderNumber: String(order.order_number),
+                orderType: String(order.order_type),
+                status: 'finalized',
+                tableId: order.dining_table_id ? String(order.dining_table_id) : null,
+                tableCode: order.table_code ? String(order.table_code) : null,
+                customerId: order.customer_id ? String(order.customer_id) : null,
+                customerNameSnapshot: order.customer_name_snapshot
+                  ? String(order.customer_name_snapshot)
+                  : null,
+                customerPhoneSnapshot: order.customer_phone_snapshot
+                  ? String(order.customer_phone_snapshot)
+                  : null,
+                deliveryAddressSnapshot: order.delivery_address_snapshot
+                  ? String(order.delivery_address_snapshot)
+                  : null,
+                deliveryRecipientName: order.delivery_recipient_name
+                  ? String(order.delivery_recipient_name)
+                  : null,
+                currencyCode: String(order.currency_code ?? 'PKR'),
+                subtotalMinor: safeMinor(order.subtotal_minor),
+                discountMinor: safeMinor(order.discount_minor),
+                taxMinor: safeMinor(order.tax_minor),
+                deliveryFeeMinor: safeMinor(order.delivery_fee_minor),
+                totalMinor: safeMinor(order.total_minor),
+                restaurantName: resolvedRestaurantName,
+                branchName: String(order.branch_name ?? ''),
+                branchAddress: order.branch_address ? String(order.branch_address) : null,
+                branchPhone: order.branch_phone ? String(order.branch_phone) : null,
+                cashierName: String(order.cashier_name ?? ''),
+                footer: order.invoice_footer ? String(order.invoice_footer) : null,
+              },
+              items: syncItems,
+              payments: syncPayments,
+            },
+          });
           result = { invoiceId, invoiceNumber, snapshot: invoiceSnapshot };
         },
       );
@@ -550,7 +789,7 @@ posRouter.post(
         const [rows] = await getMysqlPool().query<RowDataPacket[]>(
           `SELECT i.id invoice_id,i.invoice_number FROM customer_invoices i
            JOIN orders o ON o.organization_id=i.organization_id AND o.id=i.order_id
-           WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.id=? AND o.status IN ('finalized','completed')`,
+           WHERE o.organization_id=? AND o.branch_id=? AND (o.device_id IS NULL OR o.device_id=?) AND o.id=? AND o.status IN ('finalized','completed')`,
           [request.auth!.org, request.auth!.branch, request.auth!.device, request.params.orderId],
         );
         if (rows[0])
@@ -588,6 +827,47 @@ posRouter.post(
 );
 
 posRouter.post(
+  '/orders/:orderId/void',
+  csrfGuard,
+  authenticate,
+  requirePermission('pos.order.void'),
+  async (request, response, next) => {
+    try {
+      const auth = request.auth!;
+      const body = (request.body ?? {}) as { branchId?: unknown; reason?: unknown };
+      const requestedBranch =
+        typeof body.branchId === 'string' && body.branchId.trim()
+          ? body.branchId.trim()
+          : (auth.branch ?? '');
+      if (!requestedBranch || !(await assertBranchAccess(auth, requestedBranch))) {
+        return sendError(response, 403, 'BRANCH_DENIED', 'Branch access denied.');
+      }
+      const result = await voidPosOrder(
+        getMysqlPool(),
+        {
+          organizationId: auth.org,
+          branchId: requestedBranch,
+          userId: auth.sub,
+          deviceId: auth.device ?? null,
+          strictDevice: Boolean(auth.device),
+        },
+        String(request.params.orderId),
+        body.reason,
+      );
+      return response.json(result);
+    } catch (error) {
+      if (error instanceof VoidOrderError) {
+        return sendError(response, error.status, error.code, error.message);
+      }
+      if (error instanceof RangeError) {
+        return sendError(response, 400, 'RANGE_ERROR', error.message);
+      }
+      return next(error);
+    }
+  },
+);
+
+posRouter.post(
   '/orders/:orderId/complete',
   authenticate,
   requirePermission('pos.order.finalize'),
@@ -598,8 +878,8 @@ posRouter.post(
       const orderId = requestId(request.params.orderId, 'Order ID');
       await connection.beginTransaction();
       const [rows] = await connection.query<RowDataPacket[]>(
-        `SELECT status,payment_status FROM orders
-         WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? FOR UPDATE`,
+        `SELECT order_number,status,payment_status FROM orders
+         WHERE organization_id=? AND branch_id=? AND (device_id IS NULL OR device_id=?) AND id=? FOR UPDATE`,
         [auth.org, auth.branch, auth.device, orderId],
       );
       const order = rows[0];
@@ -623,7 +903,7 @@ posRouter.post(
       const at = new Date();
       await connection.query(
         `UPDATE orders SET status='completed',updated_at=?
-         WHERE organization_id=? AND branch_id=? AND device_id=? AND id=? AND status='finalized'`,
+         WHERE organization_id=? AND branch_id=? AND (device_id IS NULL OR device_id=?) AND id=? AND status='finalized'`,
         [at, auth.org, auth.branch, auth.device, orderId],
       );
       await connection.query(
@@ -631,13 +911,53 @@ posRouter.post(
          VALUES(?,?,?,'finalized','completed',?,?,?,?)`,
         [uuid(), auth.org, orderId, auth.sub, at, at, at],
       );
+      const auditId = uuid();
       await connection.query(
         `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
          VALUES(?,?,?,'pos.order.complete','order',?,'{"source":"paid_checkout"}',?,?,?)`,
-        [uuid(), auth.org, auth.sub, orderId, at, at, at],
+        [auditId, auth.org, auth.sub, orderId, at, at, at],
       );
+      const [finalizedEvents] = await connection.query<RowDataPacket[]>(
+        `SELECT id FROM sync_events WHERE organization_id=? AND aggregate_id=? AND event_type='order.finalized'
+         ORDER BY occurred_at DESC LIMIT 1`,
+        [auth.org, orderId],
+      );
+      if (auth.branch && finalizedEvents[0]) {
+        const eventId = uuid();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: auth.org,
+          branchId: auth.branch,
+          actorUserId: auth.sub,
+          eventType: 'order.completed',
+          aggregateType: 'order',
+          aggregateId: orderId,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: auth.org,
+            branchId: auth.branch,
+            deviceId: webOriginDeviceId(auth.org, auth.branch),
+            sourceTransactionId: orderId,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: at.toISOString(),
+            orderId,
+            orderNumber: String(order.order_number),
+            previousStatus: 'finalized',
+            status: 'completed',
+            actorUserId: auth.sub,
+            auditId,
+            dependsOnEventId: String(finalizedEvents[0].id),
+          },
+        });
+      }
       await connection.commit();
-      return response.json({ completed: true });
+      return response.json({
+        completed: true,
+        orderNumber: String(order.order_number),
+        actorUserId: auth.sub,
+      });
     } catch (error) {
       await connection.rollback().catch(() => undefined);
       return next(error);
@@ -712,11 +1032,12 @@ posRouter.post(
         'INSERT INTO customers(id,organization_id,code,name,phone,email,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
         [customerId, auth.org, code, name, phone || null, email || null, at, at],
       );
+      const auditId = uuid();
       await connection.query(
         `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
          VALUES(?,?,?,'pos.customer.create','customer',?,?, ?,?,?)`,
         [
-          uuid(),
+          auditId,
           auth.org,
           auth.sub,
           customerId,
@@ -726,6 +1047,45 @@ posRouter.post(
           at,
         ],
       );
+      if (auth.branch) {
+        const eventId = uuid();
+        const atIso = at.toISOString();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: auth.org,
+          branchId: auth.branch,
+          actorUserId: auth.sub,
+          eventType: 'customer.create',
+          aggregateType: 'customer',
+          aggregateId: customerId,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: auth.org,
+            branchId: auth.branch,
+            deviceId: webOriginDeviceId(auth.org, auth.branch),
+            sourceTransactionId: customerId,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: atIso,
+            entityType: 'customer',
+            entityId: customerId,
+            operation: 'created',
+            actorUserId: auth.sub,
+            auditId,
+            dependsOnEventIds: [],
+            snapshot: {
+              id: customerId,
+              code,
+              name,
+              phone: phone || null,
+              email: email || null,
+              createdAt: atIso,
+              updatedAt: atIso,
+            },
+          },
+        });
+      }
       await connection.commit();
       return response.status(201).json({
         customer: { id: customerId, name, phone: phone || null, email: email || null },
@@ -770,7 +1130,7 @@ posRouter.put(
       const at = apiNow();
       await connection.beginTransaction();
       const [existing] = await connection.query<RowDataPacket[]>(
-        'SELECT id FROM customers WHERE organization_id=? AND id=? FOR UPDATE',
+        'SELECT id,code,created_at FROM customers WHERE organization_id=? AND id=? FOR UPDATE',
         [auth.org, customerId],
       );
       if (existing.length !== 1) {
@@ -786,11 +1146,12 @@ posRouter.put(
         'UPDATE customers SET name=?,phone=?,email=?,updated_at=? WHERE organization_id=? AND id=?',
         [name, phone || null, email || null, at, auth.org, customerId],
       );
+      const auditId = uuid();
       await connection.query(
         `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
          VALUES(?,?,?,'pos.customer.update','customer',?,?, ?,?,?)`,
         [
-          uuid(),
+          auditId,
           auth.org,
           auth.sub,
           customerId,
@@ -800,6 +1161,45 @@ posRouter.put(
           at,
         ],
       );
+      if (auth.branch) {
+        const eventId = uuid();
+        const atIso = at.toISOString();
+        await publishWebSyncEvent(connection, {
+          id: eventId,
+          organizationId: auth.org,
+          branchId: auth.branch,
+          actorUserId: auth.sub,
+          eventType: 'customer.update',
+          aggregateType: 'customer',
+          aggregateId: customerId,
+          occurredAt: at,
+          payload: {
+            contractVersion: 2,
+            organizationId: auth.org,
+            branchId: auth.branch,
+            deviceId: webOriginDeviceId(auth.org, auth.branch),
+            sourceTransactionId: customerId,
+            eventId,
+            idempotencyKey: eventId,
+            occurredAt: atIso,
+            entityType: 'customer',
+            entityId: customerId,
+            operation: 'updated',
+            actorUserId: auth.sub,
+            auditId,
+            dependsOnEventIds: [],
+            snapshot: {
+              id: customerId,
+              code: String(existing[0]!.code),
+              name,
+              phone: phone || null,
+              email: email || null,
+              createdAt: new Date(existing[0]!.created_at as string | Date).toISOString(),
+              updatedAt: atIso,
+            },
+          },
+        });
+      }
       await connection.commit();
       return response.json({
         customer: { id: customerId, name, phone: phone || null, email: email || null },
@@ -893,19 +1293,22 @@ posRouter.get(
         `SELECT o.order_number,o.order_type,t.table_code,oi.id item_id,
           oi.product_name_snapshot product_name,oi.variant_name_snapshot variant_name,oi.quantity,oi.notes,
           b.name branch_name,
-          COALESCE((SELECT value FROM branch_settings WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND setting_key='business_name'),
-            (SELECT value FROM system_settings WHERE organization_id=o.organization_id AND setting_key='business_name'),
-            (SELECT value FROM branch_settings WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND setting_key='restaurant_name'),
-            'Ibrahim and Muaaz Restaurant') restaurant_name,
+          COALESCE(
+            (SELECT NULLIF(TRIM(value),'') FROM branch_settings WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND setting_key='business_name' LIMIT 1),
+            (SELECT NULLIF(TRIM(value),'') FROM system_settings WHERE organization_id=o.organization_id AND setting_key='business_name' LIMIT 1),
+            (SELECT NULLIF(TRIM(value),'') FROM branch_settings WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND setting_key='restaurant_name' LIMIT 1),
+            NULLIF(TRIM(org.name),'')
+          ) restaurant_name,
           (SELECT value FROM branch_settings WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND setting_key='address') branch_address,
           (SELECT value FROM branch_settings WHERE organization_id=o.organization_id AND branch_id=o.branch_id AND setting_key='phone') branch_phone
          FROM orders o
+         JOIN organizations org ON org.id=o.organization_id
          JOIN order_items oi ON oi.organization_id=o.organization_id AND oi.order_id=o.id
          JOIN branches b ON b.organization_id=o.organization_id AND b.id=o.branch_id
          LEFT JOIN dining_tables t ON t.organization_id=o.organization_id AND t.branch_id=o.branch_id AND t.id=o.dining_table_id
-         WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.id=? AND oi.id=?
+         WHERE o.organization_id=? AND o.branch_id=? AND o.id=? AND oi.id=?
            AND o.status IN ('draft','finalized','completed')`,
-        [auth.org, auth.branch, auth.device, orderId, itemId],
+        [auth.org, auth.branch, orderId, itemId],
       );
       const item = rows[0];
       if (!item)
@@ -913,7 +1316,7 @@ posRouter.get(
           response,
           404,
           'ORDER_ITEM_NOT_FOUND',
-          'Saved order item was not found for this authorized POS device.',
+          'Saved order item was not found in this authorized branch.',
         );
       const [modifierRows] = await pool.query<RowDataPacket[]>(
         'SELECT name_snapshot FROM order_item_modifiers WHERE organization_id=? AND order_item_id=? ORDER BY created_at,id',
@@ -921,7 +1324,12 @@ posRouter.get(
       );
       return response.json({
         ticket: {
-          restaurantName: String(item.restaurant_name),
+          restaurantName: resolveDisplayRestaurantName(item, {
+            organizationId: auth.org,
+            branchId: auth.branch!,
+            orderId,
+            contextLabel: 'POS kitchen ticket',
+          }),
           branchName: String(item.branch_name),
           branchAddress: item.branch_address ? String(item.branch_address) : null,
           branchPhone: item.branch_phone ? String(item.branch_phone) : null,
@@ -955,11 +1363,78 @@ posRouter.get(
       const draft = await loadPosDraft(getMysqlPool(), {
         organizationId: auth.org,
         branchId: auth.branch!,
-        deviceId: auth.device!,
+        deviceId: null,
         orderId,
       });
       if (!draft) return sendError(response, 404, 'DRAFT_NOT_FOUND', 'Draft order was not found');
       return response.json(draft);
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+posRouter.get(
+  '/orders/:orderId',
+  authenticate,
+  requirePermission('pos.access'),
+  async (request, response, next) => {
+    try {
+      const { auth } = await assertPosScope(request);
+      const orderId = requestId(request.params.orderId, 'Order ID');
+      const pool = getMysqlPool();
+      const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT o.status,o.payment_status,i.id invoice_id,i.invoice_number,i.invoice_snapshot,
+          (SELECT h.changed_by FROM order_status_history h
+           WHERE h.organization_id=o.organization_id AND h.order_id=o.id AND h.to_status='completed'
+           ORDER BY h.changed_at DESC LIMIT 1) completed_by_user_id,
+          (SELECT u.display_name FROM order_status_history h
+           JOIN users u ON u.organization_id=h.organization_id AND u.id=h.changed_by
+           WHERE h.organization_id=o.organization_id AND h.order_id=o.id AND h.to_status='completed'
+           ORDER BY h.changed_at DESC LIMIT 1) completed_by_name
+         FROM orders o
+         LEFT JOIN customer_invoices i ON i.organization_id=o.organization_id AND i.branch_id=o.branch_id AND i.order_id=o.id
+         WHERE o.organization_id=? AND o.branch_id=? AND o.id=?`,
+        [auth.org, auth.branch, orderId],
+      );
+      const order = rows[0];
+      if (!order) return sendError(response, 404, 'ORDER_NOT_FOUND', 'Order was not found.');
+      if (order.status === 'draft') {
+        const draft = await loadPosDraft(pool, {
+          organizationId: auth.org,
+          branchId: auth.branch!,
+          deviceId: null,
+          orderId,
+        });
+        if (!draft) return sendError(response, 404, 'DRAFT_NOT_FOUND', 'Draft was not found.');
+        return response.json({ kind: 'draft', ...draft });
+      }
+      if (!order.invoice_id || !order.invoice_snapshot) {
+        const saved = await loadPosDraft(pool, {
+          organizationId: auth.org,
+          branchId: auth.branch!,
+          deviceId: null,
+          orderId,
+          allowFinalizedRead: true,
+        });
+        if (!saved) return sendError(response, 404, 'ORDER_NOT_FOUND', 'Order was not found.');
+        return response.json({
+          kind: 'order',
+          completedByUserId: order.completed_by_user_id ? String(order.completed_by_user_id) : null,
+          completedByName: order.completed_by_name ? String(order.completed_by_name) : null,
+          ...saved,
+        });
+      }
+      return response.json({
+        kind: 'finalized',
+        status: String(order.status),
+        paymentStatus: String(order.payment_status),
+        invoiceId: String(order.invoice_id),
+        invoiceNumber: String(order.invoice_number),
+        snapshot: order.invoice_snapshot,
+        completedByUserId: order.completed_by_user_id ? String(order.completed_by_user_id) : null,
+        completedByName: order.completed_by_name ? String(order.completed_by_name) : null,
+      });
     } catch (error) {
       return next(error);
     }
@@ -985,24 +1460,13 @@ posRouter.get(
         page > 100000
       )
         return sendError(response, 400, 'INVALID_FILTER', 'Invalid order filter or page');
-      const where = `o.organization_id=? AND o.branch_id=? AND o.device_id=?
-      AND ((?='all' AND o.status IN ('draft','finalized','completed'))
+      const where = `o.organization_id=? AND o.branch_id=?
+      AND ((?='all' AND o.status IN ('draft','finalized','completed','voided'))
        OR (?='draft' AND o.status='draft') OR (?='paid' AND o.status IN ('finalized','completed')))
       AND (?='' OR INSTR(LOWER(o.order_number),LOWER(?))>0
        OR INSTR(LOWER(COALESCE(o.customer_name_snapshot,'')),LOWER(?))>0
        OR INSTR(LOWER(COALESCE(t.table_code,'')),LOWER(?))>0)`;
-      const args = [
-        auth.org,
-        auth.branch,
-        auth.device,
-        filter,
-        filter,
-        filter,
-        search,
-        search,
-        search,
-        search,
-      ];
+      const args = [auth.org, auth.branch, filter, filter, filter, search, search, search, search];
       const joins =
         'LEFT JOIN dining_tables t ON t.organization_id=o.organization_id AND t.id=o.dining_table_id';
       const pool = getMysqlPool();
@@ -1119,15 +1583,15 @@ posRouter.get(
         ),
         pool.query<RowDataPacket[]>(
           `SELECT id,order_number,order_type,dining_table_id,customer_name_snapshot,total_minor,created_at,updated_at FROM orders
-         WHERE organization_id=? AND branch_id=? AND device_id=? AND status='draft' ORDER BY updated_at DESC LIMIT 20`,
-          [organizationId, branchId, auth.device],
+         WHERE organization_id=? AND branch_id=? AND status='draft' ORDER BY updated_at DESC LIMIT 20`,
+          [organizationId, branchId],
         ),
         pool.query<RowDataPacket[]>(
           `SELECT o.id,i.id invoice_id,i.invoice_snapshot,o.order_number,o.order_type,o.dining_table_id,o.customer_name_snapshot,o.status,o.total_minor,o.created_at FROM orders o
          LEFT JOIN customer_invoices i ON i.organization_id=o.organization_id AND i.order_id=o.id
-         WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.status IN ('finalized','completed')
+         WHERE o.organization_id=? AND o.branch_id=? AND o.status IN ('finalized','completed')
          ORDER BY o.finalized_at DESC LIMIT 10`,
-          [organizationId, branchId, auth.device],
+          [organizationId, branchId],
         ),
         pool.query<RowDataPacket[]>(
           `SELECT j.order_item_id,j.status,j.created_at,j.error_details
@@ -1137,6 +1601,11 @@ posRouter.get(
       ]);
 
       const requirements = await loadPosRequirements(pool, organizationId, locationId);
+      const modifierGroupsByProduct = await loadModifierGroupsForProducts(
+        pool,
+        organizationId,
+        catalogRows.map((row) => String(row.product_id)),
+      );
 
       const products = catalogRows.map((row) => {
         const type = String(row.product_type);
@@ -1152,6 +1621,7 @@ posRouter.get(
           productType: type,
           priceMinor: safeMinor(row.price_minor),
           available,
+          modifierGroups: modifierGroupsByProduct.get(String(row.product_id).toLowerCase()) ?? [],
         };
       });
 

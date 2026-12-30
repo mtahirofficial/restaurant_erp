@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import type { RowDataPacket } from 'mysql2/promise';
 import { getMysqlPool } from '../db/mysql.js';
 import {
@@ -11,7 +11,18 @@ import {
   sendError,
 } from '../auth/middleware.js';
 import { uuid } from '../auth/security.js';
-import { isSupportedSyncEventType, validateSyncPayloadContract } from '@restaurant/validation';
+import {
+  isSupportedSyncEventType,
+  SYNC_EVENT_TYPES,
+  validateSyncPayloadContract,
+} from '@restaurant/validation';
+import {
+  clampCronBatchSize,
+  extractCronSecretHeader,
+  isAuthorizedCronSecret,
+  MIN_CRON_SECRET_LENGTH,
+  sweepPendingSyncInbox,
+} from './cron-recovery.js';
 import { recordDependencies } from './dependencies.js';
 import { processSyncEvent } from './materialize.js';
 import {
@@ -24,11 +35,70 @@ import {
 export const syncRouter = Router();
 const batchLimit = 20;
 const eventByteLimit = 64 * 1024;
-const syncLimiter = rateLimit({
+
+function rateLimitHandler(_request: Request, response: Response) {
+  return sendError(
+    response,
+    429,
+    'RATE_LIMITED',
+    'Too many synchronization requests; retry shortly.',
+  );
+}
+
+/**
+ * Scope sync throttling by authenticated organization/device/user so multiple
+ * devices or tabs behind a single restaurant Wi-Fi NAT IP do not starve each other.
+ * Unauthenticated calls still fall back to normalized IP throttling.
+ */
+export function syncRateLimitKey(request: Request): string {
+  const auth = request.auth;
+  if (auth?.org && auth?.sub) {
+    return auth.device
+      ? `sync:org:${auth.org}:device:${auth.device}:user:${auth.sub}`
+      : `sync:org:${auth.org}:user:${auth.sub}`;
+  }
+  return `sync:ip:${ipKeyGenerator(request.ip ?? '127.0.0.1')}`;
+}
+
+const syncPollLimiter = rateLimit({
   windowMs: 60_000,
-  limit: 60,
+  limit: 180,
+  keyGenerator: syncRateLimitKey,
   standardHeaders: true,
   legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+const syncWriteLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 60,
+  keyGenerator: syncRateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+const syncProvisionSnapshotLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 15,
+  keyGenerator: syncRateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+const syncProvisionChunkLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 120,
+  keyGenerator: syncRateLimitKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+const syncCronLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 12,
+  keyGenerator: (request: Request) => `sync:cron:${ipKeyGenerator(request.ip ?? '127.0.0.1')}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
 });
 const validId = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f\d-]{32,36}$/i.test(value);
@@ -186,6 +256,9 @@ export function requiredEventPermission(type: string): string | string[] | null 
   if (type.startsWith('printing.kitchen.')) return 'printing.kitchen';
   if (type.startsWith('printing.invoice.')) return 'printing.invoice';
   if (type === 'printer.configured') return 'printing.settings';
+  if (type === 'product.created') return 'products.create';
+  if (type === 'recipe.status.updated') return 'recipes.update';
+  if (type === 'branch.saved') return 'branches.assign';
   return null;
 }
 interface SyncEvent {
@@ -421,7 +494,7 @@ syncRouter.post(
   authenticate,
   requirePermission('sync.upload'),
   csrf,
-  syncLimiter,
+  syncWriteLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);
@@ -580,7 +653,7 @@ syncRouter.get(
   '/status',
   authenticate,
   requirePermission('sync.upload'),
-  syncLimiter,
+  syncPollLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);
@@ -634,7 +707,7 @@ syncRouter.post(
   authenticate,
   requirePermission('sync.upload'),
   csrf,
-  syncLimiter,
+  syncWriteLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);
@@ -672,11 +745,82 @@ syncRouter.post(
   },
 );
 
+// Hostinger-compatible cron recovery endpoint protected by a dedicated secret header.
+// Fails closed when SYNC_CRON_SECRET is unset or weaker than MIN_CRON_SECRET_LENGTH.
+syncRouter.post('/cron/process', syncCronLimiter, async (request, response, next) => {
+  try {
+    const expected = process.env.SYNC_CRON_SECRET;
+    if (!expected || expected.trim().length < MIN_CRON_SECRET_LENGTH) {
+      return sendError(
+        response,
+        503,
+        'CRON_NOT_CONFIGURED',
+        'Sync recovery cron secret is not configured.',
+      );
+    }
+    const provided = extractCronSecretHeader({
+      authorization: request.get('authorization'),
+      'x-sync-cron-secret': request.get('x-sync-cron-secret'),
+    });
+    if (!isAuthorizedCronSecret(provided, expected)) {
+      return sendError(response, 401, 'CRON_UNAUTHORIZED', 'Invalid sync recovery credentials.');
+    }
+    const body = (request.body ?? {}) as { limit?: unknown; organizationId?: unknown };
+    let limit: number;
+    try {
+      limit = clampCronBatchSize(body.limit);
+    } catch (err) {
+      return sendError(
+        response,
+        400,
+        'CRON_LIMIT_INVALID',
+        err instanceof Error ? err.message : 'Invalid batch limit.',
+      );
+    }
+    const organizationId =
+      body.organizationId === undefined ||
+      body.organizationId === null ||
+      body.organizationId === ''
+        ? undefined
+        : validId(body.organizationId)
+          ? body.organizationId
+          : null;
+    if (organizationId === null) {
+      return sendError(
+        response,
+        400,
+        'CRON_ORGANIZATION_INVALID',
+        'Organization ID must be a valid UUID.',
+      );
+    }
+    const summary = await sweepPendingSyncInbox(getMysqlPool(), {
+      limit,
+      organizationId,
+      workerId: `cron-http:${process.pid}:${Date.now()}`,
+    });
+    return response.json({
+      status: summary.skipped ? 'skipped' : 'ok',
+      reason: summary.reason ?? null,
+      examined: summary.examined,
+      processed: summary.processed,
+      applied: summary.applied,
+      pending: summary.pending,
+      retryableFailure: summary.retryableFailure,
+      conflict: summary.conflict,
+      permanentlyFailed: summary.permanentlyFailed,
+      skippedClaimed: summary.skippedClaimed,
+      exhaustedSkipped: summary.exhaustedSkipped,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 syncRouter.get(
   '/changes',
   authenticate,
   requirePermission('sync.pull'),
-  syncLimiter,
+  syncPollLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);
@@ -695,7 +839,7 @@ syncRouter.get(
         COALESCE(e.device_id,JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.deviceId'))) device_id
       FROM sync_applied_changes a JOIN sync_events e ON e.organization_id=a.organization_id AND e.id=a.event_id
       LEFT JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
-      WHERE e.organization_id=? AND (e.branch_id=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.sourceBranchId'))=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.destinationBranchId'))=? OR e.event_type IN ('customer.create','customer.update','ingredient.created','ingredient.updated','recipe.version.created','unit_conversion.updated','supplier.saved')) AND (e.device_id IS NULL OR e.device_id<>?) AND a.change_sequence>? AND (i.status='applied' OR (e.device_id IS NULL AND e.materialization_status='applied')) ORDER BY a.change_sequence LIMIT ?`,
+      WHERE e.organization_id=? AND (e.branch_id=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.sourceBranchId'))=? OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.destinationBranchId'))=? OR e.event_type IN ('customer.create','customer.update','ingredient.created','ingredient.updated','recipe.version.created','recipe.status.updated','unit_conversion.updated','supplier.saved','product.created','branch.saved')) AND NOT (e.event_type IN ('inventory.adjustment','inventory.wastage','inventory_count.finalized') AND JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.stockLocationId')) IN (SELECT id FROM stock_locations WHERE organization_id=e.organization_id AND branch_id IS NULL)) AND (e.device_id IS NULL OR e.device_id<>?) AND a.change_sequence>? AND (i.status='applied' OR (e.device_id IS NULL AND e.materialization_status='applied')) ORDER BY a.change_sequence LIMIT ?`,
         [
           scope.organizationId,
           scope.branchId,
@@ -720,11 +864,655 @@ syncRouter.get(
   },
 );
 
+const ORG_WIDE_SYNC_TYPES = [
+  'customer.create',
+  'customer.update',
+  'ingredient.created',
+  'ingredient.updated',
+  'recipe.version.created',
+  'recipe.status.updated',
+  'unit_conversion.updated',
+  'supplier.saved',
+  'product.created',
+  'branch.saved',
+] as const;
+
+function syncDomainForEvent(eventType: string): string {
+  if (eventType.startsWith('order.') || eventType === 'invoice.issued') return 'orders';
+  if (eventType.startsWith('customer.')) return 'customers';
+  if (eventType === 'product.created') return 'catalog';
+  if (eventType.startsWith('recipe.')) return 'recipes';
+  if (eventType.startsWith('ingredient.') || eventType.startsWith('unit_conversion.'))
+    return 'inventory';
+  if (eventType.startsWith('inventory')) return 'inventory';
+  if (eventType.startsWith('supplier') || eventType.startsWith('purchase')) return 'purchases';
+  if (eventType.startsWith('transfer.')) return 'inventory';
+  if (eventType === 'branch.saved') return 'branches';
+  if (eventType.startsWith('printing.') || eventType === 'printer.configured') return 'printing';
+  return 'general';
+}
+
+async function allowedWebBranches(auth: NonNullable<Request['auth']>): Promise<string[]> {
+  const [branches] = await getMysqlPool().query<RowDataPacket[]>(
+    "SELECT id FROM branches WHERE organization_id=? AND status='active'",
+    [auth.org],
+  );
+  const allowed = await Promise.all(
+    branches.map(async (b) =>
+      (await assertBranchAccess(auth, String(b.id))) ? String(b.id) : null,
+    ),
+  );
+  return allowed.filter((id): id is string => id !== null);
+}
+
+function hasAnyPermission(granted: ReadonlySet<string>, required: readonly string[]): boolean {
+  return required.some((code) => granted.has(code));
+}
+
+export function canViewWebSyncEvent(permissions: readonly string[], eventType: string): boolean {
+  const granted = new Set(permissions);
+  if (eventType.startsWith('order.') || eventType === 'invoice.issued') {
+    return hasAnyPermission(granted, [
+      'pos.access',
+      'pos.order.create',
+      'pos.order.finalize',
+      'pos.order.complete',
+      'reports.view',
+      'printing.invoice',
+      'printing.kitchen',
+    ]);
+  }
+  if (eventType.startsWith('customer.')) {
+    return hasAnyPermission(granted, ['pos.access', 'customers.create', 'customers.update']);
+  }
+  if (eventType === 'product.created') {
+    return hasAnyPermission(granted, [
+      'pos.access',
+      'products.create',
+      'recipes.view',
+      'recipes.create',
+    ]);
+  }
+  if (eventType.startsWith('recipe.')) {
+    return hasAnyPermission(granted, [
+      'pos.access',
+      'recipes.view',
+      'recipes.create',
+      'recipes.update',
+    ]);
+  }
+  if (eventType.startsWith('ingredient.') || eventType.startsWith('unit_conversion.')) {
+    return hasAnyPermission(granted, [
+      'inventory.view',
+      'ingredients.view',
+      'ingredients.create',
+      'ingredients.update',
+      'recipes.view',
+      'recipes.create',
+      'purchases.view',
+    ]);
+  }
+  if (eventType.startsWith('inventory')) {
+    return hasAnyPermission(granted, [
+      'inventory.view',
+      'inventory.adjust',
+      'inventory.wastage.create',
+      'inventory.cost.view',
+      'reports.view',
+    ]);
+  }
+  if (eventType.startsWith('transfer.')) {
+    return hasAnyPermission(granted, [
+      'inventory.view',
+      'inventory.transfer.create',
+      'inventory.transfer.receive',
+      'inventory.locations.assign',
+    ]);
+  }
+  if (eventType.startsWith('supplier') || eventType.startsWith('purchase')) {
+    return hasAnyPermission(granted, [
+      'purchases.view',
+      'purchases.create',
+      'purchases.approve',
+      'purchases.receive',
+      'purchases.payment.create',
+      'purchases.return.create',
+      'purchases.reports.view',
+    ]);
+  }
+  if (eventType === 'branch.saved') {
+    return hasAnyPermission(granted, [
+      'branches.assign',
+      'roles.view',
+      'roles.manage',
+      'users.view',
+      'pos.access',
+    ]);
+  }
+  if (eventType.startsWith('printing.') || eventType === 'printer.configured') {
+    return hasAnyPermission(granted, [
+      'printing.kitchen',
+      'printing.kitchen.reprint',
+      'printing.invoice',
+      'printing.invoice.reprint',
+      'printing.history.view',
+      'printing.settings',
+    ]);
+  }
+  return false;
+}
+
+export function permittedWebSyncEventTypes(permissions: readonly string[]): string[] {
+  return SYNC_EVENT_TYPES.filter((type) => canViewWebSyncEvent(permissions, type));
+}
+
+// Web-independent applied-change feed: uses normal authenticated Web session + branch access
+// + per-event RBAC filtering with zero dependency on any registered Desktop POS device.
+syncRouter.get('/web/changes', authenticate, syncPollLimiter, async (request, response, next) => {
+  try {
+    const auth = request.auth!;
+    const after = Number(request.query.after ?? 0);
+    const limit = Math.min(50, Math.max(1, Number(request.query.limit ?? 50)));
+    if (!Number.isSafeInteger(after) || after < 0)
+      return sendError(
+        response,
+        400,
+        'CURSOR_INVALID',
+        'Cloud cursor must be a non-negative integer',
+      );
+    const requestedBranch =
+      typeof request.query.branchId === 'string' && request.query.branchId.trim()
+        ? request.query.branchId.trim()
+        : '';
+    const allowed = await allowedWebBranches(auth);
+    if (requestedBranch && !allowed.includes(requestedBranch))
+      return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+    const scopeBranches = requestedBranch ? [requestedBranch] : allowed;
+    const permittedTypes = permittedWebSyncEventTypes(auth.permissions);
+    if (!scopeBranches.length || !permittedTypes.length) {
+      return response.json({
+        cursor: after,
+        latestCursor: after,
+        events: [],
+        domains: [],
+        hasMore: false,
+        latestOccurredAt: null,
+        serverTime: new Date().toISOString(),
+      });
+    }
+    const permittedOrgWideTypes = ORG_WIDE_SYNC_TYPES.filter((type) =>
+      permittedTypes.includes(type),
+    );
+    const branchSlots = scopeBranches.map(() => '?').join(',');
+    const permittedSlots = permittedTypes.map(() => '?').join(',');
+    const orgWideClause = permittedOrgWideTypes.length
+      ? ` OR e.event_type IN (${permittedOrgWideTypes.map(() => '?').join(',')})`
+      : '';
+    const pool = getMysqlPool();
+    const scopeArgs = [
+      auth.org,
+      ...permittedTypes,
+      ...scopeBranches,
+      ...scopeBranches,
+      ...scopeBranches,
+      ...permittedOrgWideTypes,
+    ];
+    const [latestRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COALESCE(MAX(a.change_sequence), 0) latest_cursor
+       FROM sync_applied_changes a
+       JOIN sync_events e ON e.organization_id=a.organization_id AND e.id=a.event_id
+       LEFT JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
+       WHERE e.organization_id=?
+         AND e.event_type IN (${permittedSlots})
+         AND (e.branch_id IN (${branchSlots})
+           OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.sourceBranchId')) IN (${branchSlots})
+           OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.destinationBranchId')) IN (${branchSlots})${orgWideClause})
+         AND (i.status='applied' OR (e.device_id IS NULL AND e.materialization_status='applied'))`,
+      scopeArgs,
+    );
+    const latestCursor = Number(latestRows[0]?.latest_cursor ?? 0);
+    if (after >= latestCursor) {
+      return response.json({
+        cursor: after,
+        latestCursor,
+        events: [],
+        domains: [],
+        hasMore: false,
+        latestOccurredAt: null,
+        serverTime: new Date().toISOString(),
+      });
+    }
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT a.change_sequence cloud_sequence,e.id,e.event_type,e.aggregate_type,e.aggregate_id,e.branch_id,e.occurred_at,e.device_id,
+        COALESCE(e.actor_user_id, NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.actorUserId')),'null')) actor_user_id,
+        u.display_name actor_name,
+        CASE WHEN e.event_type LIKE 'order.%'
+          THEN COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.orderNumber')),'null'),
+            (SELECT o.order_number FROM orders o WHERE o.organization_id=e.organization_id AND o.id=e.aggregate_id LIMIT 1))
+          ELSE NULL END order_number
+       FROM sync_applied_changes a
+       JOIN sync_events e ON e.organization_id=a.organization_id AND e.id=a.event_id
+       LEFT JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
+       LEFT JOIN users u ON u.organization_id=e.organization_id
+         AND u.id=COALESCE(e.actor_user_id, NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.actorUserId')),'null'))
+       WHERE e.organization_id=?
+         AND e.event_type IN (${permittedSlots})
+         AND (e.branch_id IN (${branchSlots})
+           OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.sourceBranchId')) IN (${branchSlots})
+           OR JSON_UNQUOTE(JSON_EXTRACT(e.payload,'$.destinationBranchId')) IN (${branchSlots})${orgWideClause})
+         AND a.change_sequence>?
+         AND (i.status='applied' OR (e.device_id IS NULL AND e.materialization_status='applied'))
+       ORDER BY a.change_sequence ASC LIMIT ?`,
+      [...scopeArgs, after, limit],
+    );
+    const nextCursor = rows.length ? Number(rows.at(-1)!.cloud_sequence) : after;
+    const domains = [...new Set(rows.map((r) => syncDomainForEvent(String(r.event_type))))];
+    return response.json({
+      cursor: nextCursor,
+      latestCursor,
+      events: rows.map((row) => ({
+        cloudSequence: Number(row.cloud_sequence),
+        id: String(row.id),
+        eventType: String(row.event_type),
+        aggregateType: row.aggregate_type ? String(row.aggregate_type) : null,
+        aggregateId: row.aggregate_id ? String(row.aggregate_id) : null,
+        branchId: row.branch_id ? String(row.branch_id) : null,
+        source: row.device_id ? 'device' : 'web',
+        occurredAt: row.occurred_at,
+        actorUserId: row.actor_user_id ? String(row.actor_user_id) : null,
+        actorName: row.actor_name ? String(row.actor_name) : null,
+        orderNumber: row.order_number ? String(row.order_number) : null,
+      })),
+      domains,
+      hasMore: nextCursor < latestCursor,
+      latestOccurredAt: rows.at(-1)?.occurred_at ?? null,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+syncRouter.get('/web/status', authenticate, syncPollLimiter, async (request, response, next) => {
+  try {
+    const auth = request.auth!;
+    const allowed = await allowedWebBranches(auth);
+    const pool = getMysqlPool();
+    if (!allowed.length) {
+      return response.json({
+        status: 'ok',
+        latestCursor: 0,
+        pendingMaterializationCount: 0,
+        conflictCount: 0,
+        failedEventCount: 0,
+        recentErrors: [],
+        serverTime: new Date().toISOString(),
+      });
+    }
+    const slots = allowed.map(() => '?').join(',');
+    const [latestRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COALESCE(MAX(a.change_sequence), 0) latest_cursor
+       FROM sync_applied_changes a
+       JOIN sync_events e ON e.organization_id=a.organization_id AND e.id=a.event_id
+       WHERE e.organization_id=? AND e.branch_id IN (${slots})`,
+      [auth.org, ...allowed],
+    );
+    const [counts] = await pool.query<RowDataPacket[]>(
+      `SELECT
+        SUM(i.status IN ('received','validated','pending_application')) pending_materialization,
+        SUM(i.status='conflict') conflict_count,
+        SUM(i.status IN ('retryable_failure','permanently_failed','rejected')) failed_events
+       FROM sync_inbox i
+       JOIN sync_events e ON e.organization_id=i.organization_id AND e.id=i.event_id
+       WHERE i.organization_id=? AND e.branch_id IN (${slots})`,
+      [auth.org, ...allowed],
+    );
+    const canSeeErrors =
+      auth.permissions.includes('sync.upload') ||
+      auth.permissions.includes('sync.pull') ||
+      auth.permissions.includes('roles.manage');
+    const [recentErrors] = canSeeErrors
+      ? await pool.query<RowDataPacket[]>(
+          `SELECT err.event_id,err.error_code,err.message,err.retry_count,err.created_at,
+            i.status processing_state,i.event_type
+           FROM sync_errors err
+           JOIN sync_events ev ON ev.organization_id=err.organization_id AND ev.id=err.event_id
+           LEFT JOIN sync_inbox i ON i.organization_id=err.organization_id AND i.device_id=err.device_id AND i.event_id=err.event_id
+           WHERE err.organization_id=? AND ev.branch_id IN (${slots}) AND err.resolved_at IS NULL
+           ORDER BY err.created_at DESC LIMIT 20`,
+          [auth.org, ...allowed],
+        )
+      : [[] as RowDataPacket[]];
+    return response.json({
+      status: 'ok',
+      latestCursor: Number(latestRows[0]?.latest_cursor ?? 0),
+      pendingMaterializationCount: Number(counts[0]?.pending_materialization ?? 0),
+      conflictCount: Number(counts[0]?.conflict_count ?? 0),
+      failedEventCount: Number(counts[0]?.failed_events ?? 0),
+      recentErrors: recentErrors.map((r) => ({
+        eventId: String(r.event_id),
+        errorCode: String(r.error_code),
+        message: String(r.message).slice(0, 300),
+        retryCount: Number(r.retry_count ?? 0),
+        processingState: r.processing_state ? String(r.processing_state) : null,
+        eventType: r.event_type ? String(r.event_type) : null,
+        createdAt: r.created_at,
+      })),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+function canReadWebSyncIssues(permissions: readonly string[]): boolean {
+  return (
+    permissions.includes('sync.upload') ||
+    permissions.includes('sync.pull') ||
+    permissions.includes('roles.manage')
+  );
+}
+
+function canManageWebSyncIssues(permissions: readonly string[]): boolean {
+  return permissions.includes('sync.upload') || permissions.includes('roles.manage');
+}
+
+syncRouter.get('/web/conflicts', authenticate, syncPollLimiter, async (request, response, next) => {
+  try {
+    const auth = request.auth!;
+    if (!canReadWebSyncIssues(auth.permissions)) {
+      return sendError(response, 403, 'FORBIDDEN', 'Sync issue access permission is required.');
+    }
+    const requestedBranch =
+      typeof request.query.branchId === 'string' && request.query.branchId.trim()
+        ? request.query.branchId.trim()
+        : '';
+    const allowed = await allowedWebBranches(auth);
+    if (requestedBranch && !allowed.includes(requestedBranch)) {
+      return sendError(response, 403, 'BRANCH_DENIED', 'This branch is unavailable.');
+    }
+    const scopeBranches = requestedBranch ? [requestedBranch] : allowed;
+    const includeResolved = request.query.includeResolved === 'true';
+    const canManage = canManageWebSyncIssues(auth.permissions);
+    if (!scopeBranches.length) {
+      return response.json({
+        issues: [],
+        summary: {
+          pending: 0,
+          conflict: 0,
+          retryableFailure: 0,
+          permanentlyFailed: 0,
+          unresolvedErrors: 0,
+        },
+        canManage,
+      });
+    }
+    const pool = getMysqlPool();
+    const slots = scopeBranches.map(() => '?').join(',');
+    const [summaryRows] = await pool.query<RowDataPacket[]>(
+      `SELECT
+        SUM(i.status IN ('received','validated','pending_application')) pending_count,
+        SUM(i.status='conflict') conflict_count,
+        SUM(i.status='retryable_failure') retryable_count,
+        SUM(i.status IN ('permanently_failed','rejected')) permanent_count
+       FROM sync_inbox i
+       JOIN sync_events e ON e.organization_id=i.organization_id AND e.id=i.event_id
+       WHERE i.organization_id=? AND e.branch_id IN (${slots})`,
+      [auth.org, ...scopeBranches],
+    );
+    const [errCountRows] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) unresolved_errors
+       FROM sync_errors err
+       JOIN sync_events e ON e.organization_id=err.organization_id AND e.id=err.event_id
+       WHERE err.organization_id=? AND e.branch_id IN (${slots}) AND err.resolved_at IS NULL`,
+      [auth.org, ...scopeBranches],
+    );
+    const filterSql = includeResolved
+      ? `(i.status IN ('pending_application','retryable_failure','permanently_failed','rejected','conflict') OR err.id IS NOT NULL)`
+      : `((i.status IN ('pending_application','retryable_failure','permanently_failed','rejected','conflict') AND (err.id IS NULL OR err.resolved_at IS NULL)) OR (err.id IS NOT NULL AND err.resolved_at IS NULL))`;
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT e.id event_id,e.event_type,e.aggregate_type,e.aggregate_id,e.branch_id,b.name branch_name,
+        COALESCE(i.device_id,err.device_id,e.device_id) device_id,
+        COALESCE(i.status,e.materialization_status) processing_state,
+        i.failure_code,i.failure_class,COALESCE(i.attempt_count,0) attempt_count,
+        err.error_code,err.message,COALESCE(err.retry_count,0) retry_count,err.resolved_at,
+        e.occurred_at,COALESCE(err.updated_at,i.updated_at,e.updated_at) updated_at
+       FROM sync_events e
+       LEFT JOIN branches b ON b.organization_id=e.organization_id AND b.id=e.branch_id
+       LEFT JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
+       LEFT JOIN sync_errors err ON err.organization_id=e.organization_id AND err.event_id=e.id
+         AND (err.device_id=e.device_id OR e.device_id IS NULL)
+       WHERE e.organization_id=? AND e.branch_id IN (${slots}) AND ${filterSql}
+       ORDER BY updated_at DESC, e.id DESC LIMIT 200`,
+      [auth.org, ...scopeBranches],
+    );
+    return response.json({
+      issues: rows.map((r) => ({
+        eventId: String(r.event_id),
+        eventType: String(r.event_type),
+        aggregateType: r.aggregate_type ? String(r.aggregate_type) : null,
+        aggregateId: r.aggregate_id ? String(r.aggregate_id) : null,
+        branchId: r.branch_id ? String(r.branch_id) : null,
+        branchName: r.branch_name ? String(r.branch_name) : null,
+        deviceId: r.device_id ? String(r.device_id) : null,
+        processingState: r.processing_state ? String(r.processing_state) : null,
+        failureCode: r.failure_code ? String(r.failure_code) : null,
+        failureClass: r.failure_class ? String(r.failure_class) : null,
+        errorCode: r.error_code ? String(r.error_code) : null,
+        message: r.message ? String(r.message).slice(0, 300) : null,
+        retryCount: Number(r.retry_count ?? 0),
+        attemptCount: Number(r.attempt_count ?? 0),
+        occurredAt: r.occurred_at ? new Date(r.occurred_at).toISOString() : null,
+        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null,
+        resolvedAt: r.resolved_at ? new Date(r.resolved_at).toISOString() : null,
+      })),
+      summary: {
+        pending: Number(summaryRows[0]?.pending_count ?? 0),
+        conflict: Number(summaryRows[0]?.conflict_count ?? 0),
+        retryableFailure: Number(summaryRows[0]?.retryable_count ?? 0),
+        permanentlyFailed: Number(summaryRows[0]?.permanent_count ?? 0),
+        unresolvedErrors: Number(errCountRows[0]?.unresolved_errors ?? 0),
+      },
+      canManage,
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+syncRouter.post(
+  '/web/events/:eventId/retry',
+  authenticate,
+  csrf,
+  syncWriteLimiter,
+  async (request, response, next) => {
+    try {
+      const auth = request.auth!;
+      if (!canManageWebSyncIssues(auth.permissions)) {
+        return sendError(response, 403, 'FORBIDDEN', 'Sync management permission is required.');
+      }
+      const eventId = String(request.params.eventId ?? '');
+      if (!validId(eventId)) {
+        return sendError(response, 400, 'EVENT_ID_INVALID', 'Event ID must be a UUID.');
+      }
+      const allowed = await allowedWebBranches(auth);
+      if (!allowed.length) {
+        return sendError(response, 404, 'SYNC_EVENT_NOT_FOUND', 'Sync event was not found.');
+      }
+      const slots = allowed.map(() => '?').join(',');
+      const pool = getMysqlPool();
+      const [rows] = await pool.query<RowDataPacket[]>(
+        `SELECT e.id,e.branch_id,i.device_id,i.status
+         FROM sync_events e
+         JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
+         WHERE e.organization_id=? AND e.id=? AND e.branch_id IN (${slots}) LIMIT 1`,
+        [auth.org, eventId, ...allowed],
+      );
+      const row = rows[0];
+      if (!row || !row.device_id) {
+        return sendError(response, 404, 'SYNC_EVENT_NOT_FOUND', 'Sync event was not found.');
+      }
+      const previousState = String(row.status);
+      if (previousState === 'applied') {
+        return sendError(response, 409, 'EVENT_ALREADY_APPLIED', 'This event is already applied.');
+      }
+      if (['conflict', 'permanently_failed', 'rejected'].includes(previousState)) {
+        return sendError(
+          response,
+          409,
+          'EVENT_NOT_RETRYABLE',
+          'Conflicted or permanently failed events must be reviewed and marked resolved instead of blindly retried.',
+        );
+      }
+      const result = await processSyncEvent(pool, auth.org, String(row.device_id), eventId);
+      const at = new Date();
+      await pool.query(
+        `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
+         VALUES(?,?,?,'sync.event.web_retried','sync_event',?,?,?,?,?)`,
+        [
+          uuid(),
+          auth.org,
+          auth.sub,
+          eventId,
+          JSON.stringify({
+            source: 'web',
+            branchId: String(row.branch_id),
+            deviceId: String(row.device_id),
+            previousState,
+            nextState: result.status,
+          }),
+          at,
+          at,
+          at,
+        ],
+      );
+      return response.json({ eventId, previousState, status: result.status });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+syncRouter.post(
+  '/web/events/:eventId/resolve',
+  authenticate,
+  csrf,
+  syncWriteLimiter,
+  async (request, response, next) => {
+    const auth = request.auth!;
+    if (!canManageWebSyncIssues(auth.permissions)) {
+      return sendError(response, 403, 'FORBIDDEN', 'Sync management permission is required.');
+    }
+    const eventId = String(request.params.eventId ?? '');
+    if (!validId(eventId)) {
+      return sendError(response, 400, 'EVENT_ID_INVALID', 'Event ID must be a UUID.');
+    }
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const resolutionNotes =
+      typeof body.resolutionNotes === 'string' ? body.resolutionNotes.trim().slice(0, 500) : '';
+    if (resolutionNotes.length < 5) {
+      return sendError(
+        response,
+        400,
+        'RESOLUTION_NOTES_REQUIRED',
+        'Provide at least 5 characters explaining how this sync issue was resolved.',
+      );
+    }
+    const connection = await getMysqlPool().getConnection();
+    try {
+      const allowed = await allowedWebBranches(auth);
+      if (!allowed.length) {
+        return sendError(response, 404, 'SYNC_EVENT_NOT_FOUND', 'Sync event was not found.');
+      }
+      const slots = allowed.map(() => '?').join(',');
+      await connection.beginTransaction();
+      const [rows] = await connection.query<RowDataPacket[]>(
+        `SELECT e.id,e.branch_id,i.device_id,i.status,i.failure_code
+         FROM sync_events e
+         JOIN sync_inbox i ON i.organization_id=e.organization_id AND i.device_id=e.device_id AND i.event_id=e.id
+         WHERE e.organization_id=? AND e.id=? AND e.branch_id IN (${slots}) FOR UPDATE`,
+        [auth.org, eventId, ...allowed],
+      );
+      const row = rows[0];
+      if (!row || !row.device_id) {
+        await connection.rollback();
+        return sendError(response, 404, 'SYNC_EVENT_NOT_FOUND', 'Sync event was not found.');
+      }
+      const previousState = String(row.status);
+      if (previousState === 'applied') {
+        await connection.rollback();
+        return sendError(
+          response,
+          409,
+          'EVENT_ALREADY_APPLIED',
+          'Applied events cannot be resolved.',
+        );
+      }
+      const at = new Date();
+      const deviceId = String(row.device_id);
+      const [updateResult] = await connection.query(
+        `UPDATE sync_errors SET resolved_at=?,updated_at=?
+         WHERE organization_id=? AND device_id=? AND event_id=? AND resolved_at IS NULL`,
+        [at, at, auth.org, deviceId, eventId],
+      );
+      const affected = Number((updateResult as { affectedRows?: number }).affectedRows ?? 0);
+      if (affected === 0) {
+        await connection.query(
+          `INSERT INTO sync_errors(id,organization_id,device_id,event_id,error_code,message,retry_count,resolved_at,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,0,?,?,?)`,
+          [
+            uuid(),
+            auth.org,
+            deviceId,
+            eventId,
+            String(row.failure_code || previousState.toUpperCase()).slice(0, 64),
+            resolutionNotes,
+            at,
+            at,
+            at,
+          ],
+        );
+      }
+      await connection.query(
+        `INSERT INTO audit_logs(id,organization_id,actor_user_id,action,entity_type,entity_id,detail,occurred_at,created_at,updated_at)
+         VALUES(?,?,?,'sync.error.resolved','sync_event',?,?,?,?,?)`,
+        [
+          uuid(),
+          auth.org,
+          auth.sub,
+          eventId,
+          JSON.stringify({
+            source: 'web',
+            branchId: String(row.branch_id),
+            deviceId,
+            previousState,
+            resolutionNotes,
+          }),
+          at,
+          at,
+          at,
+        ],
+      );
+      await connection.commit();
+      return response.json({
+        eventId,
+        status: previousState,
+        resolvedAt: at.toISOString(),
+      });
+    } catch (error) {
+      await connection.rollback().catch(() => undefined);
+      return next(error);
+    } finally {
+      connection.release();
+    }
+  },
+);
+
 syncRouter.get(
   '/errors',
   authenticate,
   requirePermission('sync.upload'),
-  syncLimiter,
+  syncPollLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);
@@ -748,7 +1536,7 @@ syncRouter.post(
   authenticate,
   requirePermission('sync.provision'),
   csrf,
-  syncLimiter,
+  syncProvisionSnapshotLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);
@@ -797,7 +1585,7 @@ syncRouter.post(
           userRoleAssignments:
             'SELECT ur.id,ur.organization_id,ur.user_id,ur.role_id,ur.created_at,ur.updated_at FROM user_roles ur JOIN user_branch_access a ON a.organization_id=ur.organization_id AND a.user_id=ur.user_id WHERE ur.organization_id=? AND a.branch_id=?',
           rolePermissions:
-            'SELECT rp.id,rp.role_id,rp.permission_id,rp.created_at,rp.updated_at FROM role_permissions rp JOIN roles r ON r.id=rp.role_id JOIN user_roles ur ON ur.organization_id=r.organization_id AND ur.role_id=r.id JOIN user_branch_access a ON a.organization_id=ur.organization_id AND a.user_id=ur.user_id WHERE r.organization_id=? AND a.branch_id=?',
+            'SELECT DISTINCT rp.id,rp.role_id,rp.permission_id,rp.created_at,rp.updated_at FROM role_permissions rp JOIN roles r ON r.id=rp.role_id JOIN user_roles ur ON ur.organization_id=r.organization_id AND ur.role_id=r.id JOIN user_branch_access a ON a.organization_id=ur.organization_id AND a.user_id=ur.user_id WHERE r.organization_id=? AND a.branch_id=?',
           roles:
             'SELECT DISTINCT r.id,r.organization_id,r.name,r.description,r.created_at,r.updated_at FROM roles r JOIN user_roles ur ON ur.organization_id=r.organization_id AND ur.role_id=r.id JOIN user_branch_access a ON a.organization_id=ur.organization_id AND a.user_id=ur.user_id WHERE r.organization_id=? AND a.branch_id=?',
           permissions:
@@ -962,7 +1750,7 @@ syncRouter.get(
   '/provisioning/snapshot/:snapshotId/chunks/:sequence',
   authenticate,
   requirePermission('sync.provision'),
-  syncLimiter,
+  syncProvisionChunkLimiter,
   async (request, response, next) => {
     try {
       const scope = await deviceContext(request, response);

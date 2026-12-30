@@ -8,7 +8,7 @@ import {
   isAuthStatusError,
   type AuthFailureReason,
 } from './auth-redirect';
-import { csrfToken, workspaceRequest } from './workspace-data';
+import { csrfToken, fetchCurrentSession, workspaceRequest } from './workspace-data';
 import { PosWorkspace, type PosCatalog } from './pos-workspace';
 
 export function PosMenu() {
@@ -21,6 +21,7 @@ export function PosMenu() {
   const [authFailure, setAuthFailure] = React.useState<AuthFailureReason | null>(null);
   const [initialOrder, setInitialOrder] = React.useState('');
   const [ready, setReady] = React.useState(false);
+  const loadedBranchRef = React.useRef('');
 
   React.useEffect(() => {
     const query = new URLSearchParams(window.location.search);
@@ -28,14 +29,35 @@ export function PosMenu() {
     setBranch(query.get('branchId') ?? '');
     setReady(true);
   }, []);
+  React.useEffect(() => {
+    const onSynced = () => setRevision((value) => value + 1);
+    window.addEventListener('workspace-sync-updated', onSynced);
+    return () => window.removeEventListener('workspace-sync-updated', onSynced);
+  }, []);
 
   React.useEffect(() => {
     if (!ready) return;
     let current = true;
-    setLoading(true);
+    if (loadedBranchRef.current !== branch) setLoading(true);
     setError('');
     setAuthFailure(null);
     void (async () => {
+      const session = await fetchCurrentSession();
+      if (!current) return;
+      if (session.status !== 'authenticated') {
+        const reason: AuthFailureReason = session.reason;
+        setCatalog(null);
+        setAuthFailure(reason);
+        setError(
+          reason === 'expired'
+            ? 'Your session has expired. Please sign in again.'
+            : 'Authentication required',
+        );
+        if (reason === 'expired') {
+          router.replace(buildLoginUrl(currentReturnPath(), reason));
+        }
+        return;
+      }
       const data = await workspaceRequest(
         'management/workspace/catalog' + (branch ? '?branchId=' + encodeURIComponent(branch) : ''),
       );
@@ -61,7 +83,9 @@ export function PosMenu() {
           productName: String(row.product_name ?? ''),
           priceMinor: String(row.price_minor ?? '0'),
           available: typeof row.available === 'boolean' ? row.available : null,
+          modifierGroups: Array.isArray(row.modifierGroups) ? row.modifierGroups : [],
         }));
+      loadedBranchRef.current = branch;
       setCatalog({
         products,
         tables: (data.tables ?? []).map((row: Record<string, unknown>) => ({
@@ -75,6 +99,9 @@ export function PosMenu() {
           name: String(row.name),
           rateBasisPoints: Number(row.rate_basis_points),
         })),
+        discountPresets: Array.isArray(data.discountPresets)
+          ? (data.discountPresets as NonNullable<PosCatalog['discountPresets']>)
+          : [],
         branches: data.branches ?? [],
         branchId: data.branchId ?? '',
         currency: String(data.currency ?? 'PKR'),

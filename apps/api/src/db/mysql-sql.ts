@@ -184,7 +184,7 @@ export function splitMysqlStatements(sql: string): string[] {
   return statements;
 }
 
-function stripLeadingComments(input: string): string {
+export function stripLeadingComments(input: string): string {
   let sql = input.trimStart();
   while (true) {
     const block = /^\/\*[\s\S]*?\*\/\s*/.exec(sql);

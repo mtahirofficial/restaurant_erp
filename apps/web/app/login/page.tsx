@@ -3,10 +3,12 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { resolveApiBaseUrl } from '../api-base';
 import { AuthBrand } from '../auth-brand';
 import { safeReturnPath } from '../auth-redirect';
+import { clearSessionCache, setCsrfToken } from '../workspace-data';
 
-const api = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+const api = resolveApiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
 export default function LoginPage() {
   const router = useRouter();
   const [error, setError] = useState('');
@@ -46,7 +48,10 @@ export default function LoginPage() {
           data?.error?.message ?? 'Sign in failed. Check your details and try again.',
         );
       }
+      const data = await response.json().catch(() => null);
+      setCsrfToken(data?.session?.csrfToken);
       setShowPassword(false);
+      clearSessionCache();
       router.replace(nextPath);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not connect to the API.');

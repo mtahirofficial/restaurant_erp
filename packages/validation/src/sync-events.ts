@@ -1,4 +1,5 @@
 import { SYNC_EVENT_TYPES, type SyncEventType } from '@restaurant/types';
+export { SYNC_EVENT_TYPES, type SyncEventType };
 
 export type SyncPayloadValidation = {
   valid: boolean;
@@ -20,6 +21,7 @@ const nullableUuid = (value: unknown): value is string | null => value === null 
 const nullableInteger = (value: unknown): value is number | null =>
   value === null || integer(value);
 const array = (value: unknown): value is unknown[] => Array.isArray(value);
+const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean';
 const uuid = (value: unknown): value is string =>
   typeof value === 'string' &&
   /^[a-f\d]{32}$|^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
@@ -1257,6 +1259,146 @@ export function isSupportedSyncEventType(value: unknown): value is SyncEventType
 }
 
 /** v1 is a frozen legacy envelope contract; v2 is strict and materialization-oriented. */
+function validateProductCreated(payload: Record<string, unknown>): string | null {
+  const error = fields(payload, {
+    contractVersion: (x) => x === 2,
+    organizationId: uuid,
+    branchId: uuid,
+    deviceId: uuid,
+    sourceTransactionId: uuid,
+    eventId: uuid,
+    idempotencyKey: uuid,
+    occurredAt: text,
+    entityType: (x) => x === 'product',
+    entityId: uuid,
+    operation: (x) => x === 'created',
+    actorUserId: uuid,
+    auditId: uuid,
+    dependsOnEventIds: array,
+    snapshot: object,
+  });
+  if (error) return error;
+  const depError = every(
+    payload.dependsOnEventIds,
+    (x) => (uuid(x) ? null : 'must be a UUID'),
+    true,
+  );
+  if (depError) return `dependsOnEventIds ${depError}`;
+  const s = payload.snapshot as Record<string, unknown>;
+  const snapError = fields(s, {
+    id: uuid,
+    code: text,
+    name: text,
+    productType: text,
+    isActive: isBoolean,
+    category: (x) => x === null || object(x),
+    variant: object,
+    createdAt: text,
+    updatedAt: text,
+  });
+  if (snapError) return `snapshot ${snapError}`;
+  if (s.category !== null) {
+    const catError = fields(s.category, {
+      id: uuid,
+      name: text,
+      sortOrder: (x) => integer(x, 0),
+      createdAt: text,
+      updatedAt: text,
+    });
+    if (catError) return `snapshot.category ${catError}`;
+  }
+  const varError = fields(s.variant, {
+    id: uuid,
+    code: text,
+    name: text,
+    priceMinor: (x) => integer(x, 0),
+    isActive: isBoolean,
+  });
+  if (varError) return `snapshot.variant ${varError}`;
+  if (s.id !== payload.entityId || payload.sourceTransactionId !== payload.entityId)
+    return 'product snapshot identity mismatch';
+  return null;
+}
+
+function validateRecipeStatusUpdated(payload: Record<string, unknown>): string | null {
+  const error = fields(payload, {
+    contractVersion: (x) => x === 2,
+    organizationId: uuid,
+    branchId: uuid,
+    deviceId: uuid,
+    sourceTransactionId: uuid,
+    eventId: uuid,
+    idempotencyKey: uuid,
+    occurredAt: text,
+    entityType: (x) => x === 'recipe',
+    entityId: uuid,
+    operation: (x) => x === 'status_updated',
+    actorUserId: uuid,
+    auditId: uuid,
+    dependsOnEventIds: array,
+    snapshot: object,
+  });
+  if (error) return error;
+  const depError = every(
+    payload.dependsOnEventIds,
+    (x) => (uuid(x) ? null : 'must be a UUID'),
+    true,
+  );
+  if (depError) return `dependsOnEventIds ${depError}`;
+  const s = payload.snapshot as Record<string, unknown>;
+  const snapError = fields(s, {
+    id: uuid,
+    status: (x) => x === 'active' || x === 'inactive',
+    updatedAt: text,
+  });
+  if (snapError) return `snapshot ${snapError}`;
+  if (s.id !== payload.entityId || payload.sourceTransactionId !== payload.entityId)
+    return 'recipe snapshot identity mismatch';
+  return null;
+}
+
+function validateBranchSaved(payload: Record<string, unknown>): string | null {
+  const error = fields(payload, {
+    contractVersion: (x) => x === 2,
+    organizationId: uuid,
+    branchId: uuid,
+    deviceId: uuid,
+    sourceTransactionId: uuid,
+    eventId: uuid,
+    idempotencyKey: uuid,
+    occurredAt: text,
+    entityType: (x) => x === 'branch',
+    entityId: uuid,
+    operation: (x) => x === 'created' || x === 'updated',
+    actorUserId: uuid,
+    auditId: uuid,
+    dependsOnEventIds: array,
+    snapshot: object,
+  });
+  if (error) return error;
+  const depError = every(
+    payload.dependsOnEventIds,
+    (x) => (uuid(x) ? null : 'must be a UUID'),
+    true,
+  );
+  if (depError) return `dependsOnEventIds ${depError}`;
+  const s = payload.snapshot as Record<string, unknown>;
+  const snapError = fields(s, {
+    id: uuid,
+    code: text,
+    name: text,
+    timezone: text,
+    status: (x) => x === 'active' || x === 'inactive',
+    stockLocationId: nullableUuid,
+    createdAt: text,
+    updatedAt: text,
+  });
+  if (snapError) return `snapshot ${snapError}`;
+  if (s.id !== payload.entityId || payload.sourceTransactionId !== payload.entityId)
+    return 'branch snapshot identity mismatch';
+  return null;
+}
+
 export function validateSyncPayloadContract(
   eventType: unknown,
   payloadVersion: unknown,
@@ -1346,6 +1488,15 @@ export function validateSyncPayloadContract(
     case 'printing.invoice.failed':
     case 'printing.invoice.cancelled':
       error = validatePrintOperation(payload, eventType);
+      break;
+    case 'product.created':
+      error = validateProductCreated(payload);
+      break;
+    case 'recipe.status.updated':
+      error = validateRecipeStatusUpdated(payload);
+      break;
+    case 'branch.saved':
+      error = validateBranchSaved(payload);
       break;
     default:
       error = 'Payload version 2 is not defined for this event type';

@@ -79,7 +79,9 @@ async function until(fn) {
     try {
       const value = await fn();
       if (value) return value;
-    } catch {}
+    } catch {
+      // Retry polling until DevTools is ready.
+    }
     await pause();
   }
   throw new Error('Timed out waiting for browser');
@@ -238,8 +240,6 @@ try {
     evaluate("window.printingCheck.actions.filter(x=>x==='invoice:v1').length === 2"),
   );
   await click('Refresh');
-  await click('Back to POS');
-  await until(() => evaluate("window.printingCheck.actions.includes('back')"));
   console.log('Printing UI controls passed in Edge with isolated repository and print adapters.');
 } catch (error) {
   console.error(error);

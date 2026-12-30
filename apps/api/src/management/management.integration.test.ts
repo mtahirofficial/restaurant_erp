@@ -268,10 +268,20 @@ test(
       assert.equal(product.status, 201);
       for (const area of ['inventory', 'purchases', 'pos']) {
         assert.equal((await call(`/management/workspace/${area}`)).status, 200);
-        assert.equal((await call(`/management/workspace/${area}`, 'GET', undefined, userToken)).status, 403);
+        assert.equal(
+          (await call(`/management/workspace/${area}`, 'GET', undefined, userToken)).status,
+          403,
+        );
       }
-      assert.equal((await call('/management/suppliers', 'POST', { name: 'Test Supplier', code: 'SUP-1' })).status, 201);
-      assert.equal((await call('/management/suppliers', 'POST', { name: 'Duplicate', code: 'SUP-1' })).status, 409);
+      assert.equal(
+        (await call('/management/suppliers', 'POST', { name: 'Test Supplier', code: 'SUP-1' }))
+          .status,
+        201,
+      );
+      assert.equal(
+        (await call('/management/suppliers', 'POST', { name: 'Duplicate', code: 'SUP-1' })).status,
+        409,
+      );
       assert.equal(
         (
           await call('/management/products', 'POST', {

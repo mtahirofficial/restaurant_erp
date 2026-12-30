@@ -14,6 +14,8 @@
     "dev:web": "pnpm --filter @restaurant/web dev",
     "dev:api": "pnpm --filter @restaurant/api dev",
     "build": "pnpm -r --if-present build",
+    "build:hostinger": "pnpm --filter @restaurant/types --filter @restaurant/validation --filter @restaurant/business-logic build && pnpm --filter @restaurant/api build:prod",
+    "start": "node server.mjs",
     "lint": "eslint .",
     "typecheck": "pnpm -r --if-present typecheck",
     "test:env-safety": "node --test scripts/env-safety.test.mjs",

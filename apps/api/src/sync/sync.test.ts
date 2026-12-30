@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { requiredEventPermission, validateSyncEvent } from './routes.js';
+import {
+  canViewWebSyncEvent,
+  permittedWebSyncEventTypes,
+  requiredEventPermission,
+  syncRateLimitKey,
+  validateSyncEvent,
+} from './routes.js';
+import {
+  clampCronBatchSize,
+  extractCronSecretHeader,
+  isAuthorizedCronSecret,
+  isRetryEligible,
+  MAX_CRON_ATTEMPTS,
+  retryBackoffMs,
+  STALE_CLAIM_SECONDS,
+} from './cron-recovery.js';
 import { validateSyncPayloadContract } from '@restaurant/validation';
 import {
   canonicalJson,
@@ -319,4 +334,139 @@ test('provisioning chunks are bounded, ordered, individually verified and reasse
   const tampered = chunks.map((chunk) => ({ ...chunk }));
   tampered[0]!.payload = Buffer.from('tampered');
   assert.throws(() => verifyProvisioningChunks(manifest, tampered), /failed integrity/);
+});
+
+test('syncRateLimitKey isolates authenticated users and devices behind the same NAT IP', () => {
+  const natIp = '203.0.113.10';
+  const deviceA = syncRateLimitKey({
+    ip: natIp,
+    auth: { org: 'org-1', sub: 'user-1', device: 'dev-a' },
+  } as never);
+  const deviceB = syncRateLimitKey({
+    ip: natIp,
+    auth: { org: 'org-1', sub: 'user-1', device: 'dev-b' },
+  } as never);
+  const webUser = syncRateLimitKey({
+    ip: natIp,
+    auth: { org: 'org-1', sub: 'user-2', device: null },
+  } as never);
+  const otherOrg = syncRateLimitKey({
+    ip: natIp,
+    auth: { org: 'org-2', sub: 'user-2', device: null },
+  } as never);
+  const anon = syncRateLimitKey({ ip: natIp } as never);
+  const anonIpv6 = syncRateLimitKey({ ip: '2001:db8::1' } as never);
+
+  assert.equal(new Set([deviceA, deviceB, webUser, otherOrg, anon]).size, 5);
+  assert.match(deviceA, /^sync:org:org-1:device:dev-a:user:user-1$/);
+  assert.match(webUser, /^sync:org:org-1:user:user-2$/);
+  assert.match(anon, /^sync:ip:/);
+  assert.match(anonIpv6, /^sync:ip:/);
+});
+
+test('canViewWebSyncEvent enforces domain permissions and denies unknown events', () => {
+  const cashierPerms = ['pos.access', 'pos.order.create', 'printing.kitchen', 'customers.create'];
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'order.completed'), true);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'invoice.issued'), true);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'customer.create'), true);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'printing.kitchen.queued'), true);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'purchase.received'), false);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'supplier_payment.created'), false);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'transfer.dispatched'), false);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'inventory.adjustment'), false);
+  assert.equal(canViewWebSyncEvent(cashierPerms, 'unknown.future.event'), false);
+
+  const inventoryPerms = ['inventory.view', 'inventory.transfer.receive'];
+  assert.equal(canViewWebSyncEvent(inventoryPerms, 'inventory.adjustment'), true);
+  assert.equal(canViewWebSyncEvent(inventoryPerms, 'transfer.dispatched'), true);
+  assert.equal(canViewWebSyncEvent(inventoryPerms, 'order.completed'), false);
+  assert.equal(canViewWebSyncEvent(inventoryPerms, 'purchase.received'), false);
+
+  assert.deepEqual(permittedWebSyncEventTypes([]), []);
+  assert.ok(permittedWebSyncEventTypes(['purchases.view']).includes('purchase.received'));
+  assert.ok(!permittedWebSyncEventTypes(['purchases.view']).includes('order.completed'));
+});
+
+test('cron recovery secret check fails closed and retry eligibility honors backoff and caps', () => {
+  const strong = 's'.repeat(32);
+  assert.equal(isAuthorizedCronSecret(strong, undefined), false);
+  assert.equal(isAuthorizedCronSecret('short', 'short'), false);
+  assert.equal(isAuthorizedCronSecret('wrong'.padEnd(32, 'x'), strong), false);
+  assert.equal(isAuthorizedCronSecret(strong, strong), true);
+  assert.equal(extractCronSecretHeader({ authorization: `Bearer ${strong}` }), strong);
+  assert.equal(
+    extractCronSecretHeader({ 'x-sync-cron-secret': strong, authorization: 'Bearer ignored' }),
+    strong,
+  );
+
+  assert.equal(retryBackoffMs(1), 30_000);
+  assert.equal(retryBackoffMs(2), 60_000);
+  assert.equal(retryBackoffMs(20), 3_600_000);
+  assert.equal(clampCronBatchSize(undefined), 20);
+  assert.equal(clampCronBatchSize(50), 50);
+  assert.throws(() => clampCronBatchSize(0), RangeError);
+  assert.throws(() => clampCronBatchSize(51), RangeError);
+
+  const nowMs = Date.UTC(2026, 11, 27, 12, 0, 0);
+  const old = new Date(nowMs - 120_000);
+  const recent = new Date(nowMs - 5_000);
+  assert.equal(
+    isRetryEligible({ status: 'received', attempt_count: 0, updated_at: recent }, nowMs),
+    true,
+  );
+  assert.equal(
+    isRetryEligible({ status: 'pending_application', attempt_count: 1, updated_at: recent }, nowMs),
+    true,
+  );
+  assert.equal(
+    isRetryEligible({ status: 'retryable_failure', attempt_count: 1, updated_at: recent }, nowMs),
+    false,
+  );
+  assert.equal(
+    isRetryEligible({ status: 'retryable_failure', attempt_count: 1, updated_at: old }, nowMs),
+    true,
+  );
+  assert.equal(
+    isRetryEligible(
+      { status: 'retryable_failure', attempt_count: MAX_CRON_ATTEMPTS, updated_at: old },
+      nowMs,
+    ),
+    false,
+  );
+  assert.equal(
+    isRetryEligible(
+      {
+        status: 'received',
+        attempt_count: 0,
+        updated_at: old,
+        claimed_at: new Date(nowMs - 10_000),
+      },
+      nowMs,
+    ),
+    false,
+  );
+  assert.equal(
+    isRetryEligible(
+      {
+        status: 'received',
+        attempt_count: 0,
+        updated_at: old,
+        claimed_at: new Date(nowMs - (STALE_CLAIM_SECONDS + 10) * 1000),
+      },
+      nowMs,
+    ),
+    true,
+  );
+  assert.equal(
+    isRetryEligible({ status: 'permanently_failed', attempt_count: 1, updated_at: old }, nowMs),
+    false,
+  );
+  assert.equal(
+    isRetryEligible({ status: 'conflict', attempt_count: 1, updated_at: old }, nowMs),
+    false,
+  );
+  assert.equal(
+    isRetryEligible({ status: 'applied', attempt_count: 1, updated_at: old }, nowMs),
+    false,
+  );
 });

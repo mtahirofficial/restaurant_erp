@@ -43,6 +43,9 @@ export async function materializeMaster(ctx: MaterializationContext, p: Data): P
       'unit_conversion.updated',
       'supplier.saved',
       'printer.configured',
+      'product.created',
+      'recipe.status.updated',
+      'branch.saved',
     ].includes(t)
   )
     return false;
@@ -110,6 +113,110 @@ export async function materializeMaster(ctx: MaterializationContext, p: Data): P
     return true;
   }
   const s = record(p.snapshot);
+  if (t === 'product.created') {
+    const id = str(p.entityId);
+    if (s.id !== id || p.sourceTransactionId !== id)
+      issue('permanent', 'ENTITY_ID', 'Product snapshot identity differs from the event.');
+    const at = timestamp(s.updatedAt),
+      created = timestamp(s.createdAt);
+    await ensureFresh(ctx, 'products', id, at, true);
+    let categoryId: string | null = null;
+    if (s.category !== null && s.category !== undefined) {
+      const cat = record(s.category);
+      categoryId = str(cat.id);
+      const existingCat = await find(ctx, 'product_categories', categoryId, true);
+      if (!existingCat) {
+        await insert(ctx, 'product_categories', {
+          id: categoryId,
+          organization_id: ctx.organizationId,
+          parent_id: null,
+          name: str(cat.name),
+          sort_order: integer(cat.sortOrder).toString(),
+          created_at: timestamp(cat.createdAt),
+          updated_at: timestamp(cat.updatedAt),
+        });
+      }
+    }
+    await insert(ctx, 'products', {
+      id,
+      organization_id: ctx.organizationId,
+      category_id: categoryId,
+      code: str(s.code),
+      name: str(s.name),
+      product_type: str(s.productType),
+      is_active: s.isActive ? 1 : 0,
+      created_at: created,
+      updated_at: at,
+    });
+    const variant = record(s.variant);
+    const variantId = str(variant.id);
+    if (!(await find(ctx, 'product_variants', variantId, true))) {
+      await insert(ctx, 'product_variants', {
+        id: variantId,
+        organization_id: ctx.organizationId,
+        product_id: id,
+        code: str(variant.code),
+        name: str(variant.name),
+        price_minor: integer(variant.priceMinor).toString(),
+        is_active: variant.isActive ? 1 : 0,
+        created_at: created,
+        updated_at: at,
+      });
+    }
+    return true;
+  }
+  if (t === 'recipe.status.updated') {
+    const id = str(p.entityId);
+    if (s.id !== id || p.sourceTransactionId !== id)
+      issue('permanent', 'ENTITY_ID', 'Recipe snapshot identity differs from the event.');
+    const at = timestamp(s.updatedAt);
+    await ensureFresh(ctx, 'recipes', id, at, false);
+    await update(ctx, 'recipes', id, { status: str(s.status), updated_at: at });
+    return true;
+  }
+  if (t === 'branch.saved') {
+    const id = str(p.entityId);
+    if (s.id !== id || p.sourceTransactionId !== id)
+      issue('permanent', 'ENTITY_ID', 'Branch snapshot identity differs from the event.');
+    const creating = p.operation === 'created';
+    const at = timestamp(s.updatedAt),
+      created = timestamp(s.createdAt);
+    await ensureFresh(ctx, 'branches', id, at, creating);
+    const values = {
+      code: str(s.code),
+      name: str(s.name),
+      timezone: str(s.timezone),
+      status: str(s.status),
+      updated_at: at,
+    };
+    if (creating) {
+      await insert(ctx, 'branches', {
+        id,
+        organization_id: ctx.organizationId,
+        ...values,
+        created_at: created,
+      });
+      if (s.stockLocationId != null) {
+        const locationId = str(s.stockLocationId);
+        if (!(await find(ctx, 'stock_locations', locationId, true))) {
+          await insert(ctx, 'stock_locations', {
+            id: locationId,
+            organization_id: ctx.organizationId,
+            branch_id: id,
+            code: str(s.code),
+            name: str(s.name),
+            location_type: 'branch',
+            status: str(s.status),
+            created_at: created,
+            updated_at: at,
+          });
+        }
+      }
+    } else {
+      await update(ctx, 'branches', id, values);
+    }
+    return true;
+  }
   if (t === 'unit_conversion.updated') {
     const conversions = records(s.conversions);
     if (!conversions.length || !conversions.some((x) => x.id === p.entityId))

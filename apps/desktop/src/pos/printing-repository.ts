@@ -346,12 +346,12 @@ export async function loadKitchenTicketSnapshot(
       oi.variant_name_snapshot variant_name,oi.quantity,oi.notes
      FROM orders o JOIN order_items oi ON oi.organization_id=o.organization_id AND oi.order_id=o.id
      LEFT JOIN dining_tables t ON t.branch_id=o.branch_id AND t.id=o.dining_table_id
-     WHERE o.organization_id=? AND o.branch_id=? AND o.device_id=? AND o.id=? AND oi.id=?
+     WHERE o.organization_id=? AND o.branch_id=? AND o.id=? AND oi.id=?
        AND o.status IN ('draft','finalized','completed')`,
-    [grant.organizationId, grant.branchId, deviceId, orderId, itemId],
+    [grant.organizationId, grant.branchId, orderId, itemId],
   );
   const item = rows[0];
-  if (!item) throw new Error('Saved order item was not found for this POS device.');
+  if (!item) throw new Error('Saved order item was not found in this branch.');
   const modifiers = await db.select<{ name_snapshot: string }[]>(
     'SELECT name_snapshot FROM order_item_modifiers WHERE organization_id=? AND order_item_id=? ORDER BY created_at,id',
     [grant.organizationId, itemId],
@@ -497,6 +497,7 @@ export async function createInvoicePrintJob(
     throw new Error('Missing printing.invoice.reprint permission.');
   const items = await db.select<
     {
+      id: string;
       product_name_snapshot: string;
       variant_name_snapshot: string;
       quantity: number;
@@ -507,9 +508,22 @@ export async function createInvoicePrintJob(
       tax_rate_name_snapshot: string | null;
     }[]
   >(
-    'SELECT product_name_snapshot,variant_name_snapshot,quantity,unit_price_minor,line_total_minor,discount_minor,tax_minor,tax_rate_name_snapshot FROM order_items WHERE organization_id=? AND order_id=? ORDER BY created_at,id',
+    'SELECT id,product_name_snapshot,variant_name_snapshot,quantity,unit_price_minor,line_total_minor,discount_minor,tax_minor,tax_rate_name_snapshot FROM order_items WHERE organization_id=? AND order_id=? ORDER BY created_at,id',
     [grant.organizationId, invoice.order_id],
   );
+  const itemModifiers = new Map<string, Array<{ name: string; priceDeltaMinor: number }>>();
+  for (const item of items) {
+    const mods = await db.select<{ name_snapshot: string; price_delta_minor: number }[]>(
+      'SELECT name_snapshot,price_delta_minor FROM order_item_modifiers WHERE organization_id=? AND order_item_id=? ORDER BY created_at,id',
+      [grant.organizationId, item.id],
+    );
+    if (mods.length) {
+      itemModifiers.set(
+        item.id,
+        mods.map((mod) => ({ name: mod.name_snapshot, priceDeltaMinor: mod.price_delta_minor })),
+      );
+    }
+  }
   const payments = await db.select<
     { method: string; amount_minor: number; tendered_minor: number; change_minor: number }[]
   >(
@@ -543,16 +557,20 @@ export async function createInvoicePrintJob(
     customerPhone: invoice.customer_phone,
     cashierName: cashier[0]?.display_name ?? grant.name,
     currencyCode: invoice.currency_code,
-    lines: items.map((x) => ({
-      productName: x.product_name_snapshot,
-      variantName: x.variant_name_snapshot,
-      quantity: x.quantity,
-      unitPriceMinor: x.unit_price_minor,
-      lineTotalMinor: x.line_total_minor,
-      discountMinor: x.discount_minor,
-      taxMinor: x.tax_minor,
-      taxName: x.tax_rate_name_snapshot,
-    })),
+    lines: items.map((x) => {
+      const modifiers = itemModifiers.get(x.id);
+      return {
+        productName: x.product_name_snapshot,
+        variantName: x.variant_name_snapshot,
+        quantity: x.quantity,
+        unitPriceMinor: x.unit_price_minor,
+        lineTotalMinor: x.line_total_minor,
+        discountMinor: x.discount_minor,
+        taxMinor: x.tax_minor,
+        taxName: x.tax_rate_name_snapshot,
+        ...(modifiers?.length ? { modifiers } : {}),
+      };
+    }),
     subtotalMinor: invoice.subtotal_minor,
     discountMinor: invoice.discount_minor,
     taxMinor: invoice.tax_minor,

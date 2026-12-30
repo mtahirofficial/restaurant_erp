@@ -153,6 +153,8 @@ try {
 
   const loginFields = await evaluate(`(() => ({
     hasEmail: !!document.querySelector('input[name="email"][type="email"]'),
+    emailValue: document.querySelector('input[name="email"]')?.value,
+    hasPassword: !!document.querySelector('input[name="password"][type="password"]'),
     hasOrgCode: !!document.querySelector('input[name="organizationCode"]'),
     hasIdentifier: !!document.querySelector('input[name="identifier"]'),
     hasBranchSelect: !!document.querySelector('select'),
@@ -160,6 +162,8 @@ try {
   }))()`);
   assert.deepEqual(loginFields, {
     hasEmail: true,
+    emailValue: '',
+    hasPassword: true,
     hasOrgCode: false,
     hasIdentifier: false,
     hasBranchSelect: false,

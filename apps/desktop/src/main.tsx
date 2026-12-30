@@ -168,7 +168,7 @@ function App() {
 
   if (!pairedDeviceId || editingDevice)
     return (
-      <main className="login-shell">
+      <main key="device-pairing" className="login-shell">
         <section className="login-panel">
           <div className="brand-mark">R</div>
           <p className="eyebrow">DEVICE SETUP</p>
@@ -177,10 +177,11 @@ function App() {
             Enter the registered Device ID provided by your restaurant owner. Staff will sign in
             with email and password after pairing.
           </p>
-          <form className="login-form" onSubmit={submitDevicePairing}>
+          <form key="device-pairing-form" className="login-form" onSubmit={submitDevicePairing}>
             <label htmlFor={deviceInputId}>
               Device ID
               <input
+                key="device-id-input"
                 id={deviceInputId}
                 name="deviceId"
                 defaultValue={pairedDeviceId}
@@ -216,16 +217,23 @@ function App() {
     );
 
   return (
-    <main className="login-shell">
+    <main key="staff-login" className="login-shell">
       <section className="login-panel">
         <div className="brand-mark">R</div>
         <p className="eyebrow">RESTAURANT POS</p>
         <h1>Welcome back</h1>
         <p className="muted">{message}</p>
-        <form className="login-form" onSubmit={submit}>
+        <form key="staff-login-form" className="login-form" onSubmit={submit}>
           <label htmlFor={emailId}>
             Email
-            <input id={emailId} name="email" type="email" required autoComplete="email" />
+            <input
+              key="staff-email-input"
+              id={emailId}
+              name="email"
+              type="email"
+              required
+              autoComplete="email"
+            />
           </label>
           <label htmlFor={passwordId}>
             Password

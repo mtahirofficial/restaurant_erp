@@ -1,9 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { PosDevicesPanel } from './pos-devices-panel';
 import { formatMinor, parseMinorUnits, workspaceRequest } from './workspace-data';
 
-type Tab = 'taxes' | 'discounts' | 'tables' | 'modifiers' | 'customers';
+type Tab = 'taxes' | 'discounts' | 'tables' | 'modifiers' | 'customers' | 'devices';
 
 type TaxRateRow = { id: string; name: string; rateBasisPoints: number };
 type DiscountRow = {
@@ -101,6 +102,7 @@ export function SettingsPanel({ access, currency }: { access: string[]; currency
     access.includes('roles.manage');
   const canCustCreate = access.includes('customers.create');
   const canCustUpdate = access.includes('customers.update');
+  const canDevicesManage = access.includes('devices.manage');
 
   const tabs: Array<{ id: Tab; label: string }> = [];
   if (canTaxManage || access.includes('pos.access') || access.includes('reports.view')) {
@@ -112,6 +114,7 @@ export function SettingsPanel({ access, currency }: { access: string[]; currency
   if (canTablesView) tabs.push({ id: 'tables', label: 'Dining tables' });
   if (canModView) tabs.push({ id: 'modifiers', label: 'Modifiers' });
   if (canCustView) tabs.push({ id: 'customers', label: 'Customers' });
+  if (canDevicesManage) tabs.push({ id: 'devices', label: 'POS Devices' });
 
   const [tab, setTab] = useState<Tab>(tabs[0]?.id ?? 'taxes');
   const [loading, setLoading] = useState(true);
@@ -146,6 +149,7 @@ export function SettingsPanel({ access, currency }: { access: string[]; currency
 
   const load = useCallback(async () => {
     setError('');
+    if (tab === 'devices') return;
     if (tab === 'taxes') {
       const data = await workspaceRequest('management/tax-rates');
       setTaxes((data.taxRates ?? []) as TaxRateRow[]);
@@ -597,6 +601,7 @@ export function SettingsPanel({ access, currency }: { access: string[]; currency
           <p role="status">Loading…</p>
         ) : (
           <>
+            {tab === 'devices' && <PosDevicesPanel canManage={canDevicesManage} />}
             {tab === 'taxes' && (
               <>
                 {canTaxManage && (

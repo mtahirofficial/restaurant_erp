@@ -55,6 +55,69 @@ export class ApiUnavailableError extends Error {
   }
 }
 
+export async function requestDevicePairing(input: {
+  deviceId: string;
+  organizationCode: string;
+  deviceName: string;
+}): Promise<{ status: 'pending' | 'approved'; deviceId: string; requestToken?: string }> {
+  let response: Response;
+  try {
+    response = await fetch(`${apiUrl}/api/devices/pairing-requests`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: input.deviceId.trim().toLowerCase(),
+        organizationCode: input.organizationCode.trim(),
+        deviceName: input.deviceName.trim() || 'POS Terminal',
+      }),
+    });
+  } catch {
+    throw new ApiUnavailableError();
+  }
+  const body = (await response.json().catch(() => null)) as {
+    status?: 'pending' | 'approved';
+    deviceId?: string;
+    requestToken?: string;
+    error?: { message?: string };
+  } | null;
+  if (!response.ok || !body?.status || !body.deviceId) {
+    throw new Error(body?.error?.message ?? 'Could not submit pairing request.');
+  }
+  return {
+    status: body.status,
+    deviceId: body.deviceId,
+    ...(body.requestToken ? { requestToken: body.requestToken } : {}),
+  };
+}
+
+export async function checkDevicePairingStatus(input: {
+  deviceId: string;
+  requestToken: string;
+}): Promise<{ status: 'pending' | 'approved' | 'rejected'; rejectionReason?: string | null }> {
+  let response: Response;
+  try {
+    response = await fetch(`${apiUrl}/api/devices/pairing-requests/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: input.deviceId.trim().toLowerCase(),
+        requestToken: input.requestToken,
+      }),
+    });
+  } catch {
+    throw new ApiUnavailableError();
+  }
+  const body = (await response.json().catch(() => null)) as {
+    status?: 'pending' | 'approved' | 'rejected';
+    rejectionReason?: string | null;
+    error?: { message?: string };
+  } | null;
+  if (!response.ok || !body?.status) {
+    throw new Error(body?.error?.message ?? 'Could not check approval status.');
+  }
+  return { status: body.status, rejectionReason: body.rejectionReason ?? null };
+}
+
 export async function signIn(input: { email: string; password: string }) {
   const deviceId = getPairedDeviceId();
   if (!deviceId)

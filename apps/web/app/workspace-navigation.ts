@@ -94,6 +94,7 @@ export const workspaceDestinations: WorkspaceDestination[] = [
     permissions: [],
     anyPermissions: [
       'roles.manage',
+      'devices.manage',
       'branches.assign',
       'products.create',
       'customers.create',

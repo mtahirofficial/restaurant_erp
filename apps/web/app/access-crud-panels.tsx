@@ -296,16 +296,11 @@ export function RolesManagerPanel({
   return (
     <div>
       {canManage && (
-        <button
-          type="button"
-          onClick={() => {
-            setEditing('new');
-            setSelectedPerms([]);
-            setError('');
-          }}
-        >
-          + Add role
-        </button>
+        <p className="caption">
+          Only two roles exist: <strong>Owner</strong> and <strong>Cashier</strong>. Owner-only
+          permissions (<code>branches.assign</code>, <code>devices.manage</code>,{' '}
+          <code>roles.manage</code>, <code>users.delete</code>) remain reserved for Owners.
+        </p>
       )}
       {error && (
         <p className="form-error" role="alert">
@@ -358,7 +353,9 @@ export function RolesManagerPanel({
                         <button
                           type="button"
                           className="danger-button"
-                          disabled={busy || String(r.name).toLowerCase() === 'owner'}
+                          disabled={
+                            busy || ['owner', 'cashier'].includes(String(r.name).toLowerCase())
+                          }
                           onClick={() => void removeRole(r)}
                         >
                           Delete

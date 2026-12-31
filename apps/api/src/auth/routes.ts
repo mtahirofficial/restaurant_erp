@@ -65,6 +65,47 @@ const now = () => new Date();
 const pathId = (request: Request): string => request.params.id as string;
 const validEmail = (value: unknown): value is string =>
   typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) && value.length <= 191;
+const validUuid = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
+const pairingRequestLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (_request, response) =>
+    response.status(429).json({
+      error: {
+        code: 'RATE_LIMITED',
+        message: 'Too many pairing requests; try again later',
+      },
+    }),
+});
+const pairingStatusLimiter = rateLimit({
+  windowMs: 5 * 60_000,
+  limit: 180,
+  keyGenerator: (request) => {
+    const deviceId =
+      typeof request.body?.deviceId === 'string' ? request.body.deviceId.trim().slice(0, 64) : '';
+    return `pair-status:${ipKeyGenerator(request.ip ?? '127.0.0.1')}:${deviceId}`;
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (_request, response) =>
+    response.status(429).json({
+      error: {
+        code: 'RATE_LIMITED',
+        message: 'Too many status checks; try again shortly',
+      },
+    }),
+});
+const safeTokenEquals = (storedHash: string, candidateToken: string) => {
+  const actual = tokenHash(candidateToken);
+  return (
+    Buffer.byteLength(storedHash) === Buffer.byteLength(actual) &&
+    timingSafeEqual(Buffer.from(storedHash), Buffer.from(actual))
+  );
+};
 const setSessionCookies = (response: Response, access: string, refresh: string, csrf: string) => {
   response.cookie('access_token', access, {
     httpOnly: true,
@@ -1568,13 +1609,8 @@ rolesRouter.post('/', requirePermission('roles.manage'), async (req, res, next) 
       !Array.isArray(permissionCodes)
     )
       return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid role fields');
-    if (name.trim().toLowerCase() === 'owner')
-      return sendError(
-        res,
-        400,
-        'ROLE_RESERVED',
-        'The Owner role is provisioned by the secure setup command',
-      );
+    if (name.trim().toLowerCase() !== 'cashier')
+      return sendError(res, 400, 'ROLE_RESERVED', 'Only Owner and Cashier roles are supported');
     const id = uuid(),
       at = now(),
       connection = await getMysqlPool().getConnection();
@@ -1621,6 +1657,8 @@ rolesRouter.patch('/:id', requirePermission('roles.manage'), async (req, res, ne
       (permissionCodes !== undefined && !Array.isArray(permissionCodes))
     )
       return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid role fields');
+    if (name !== undefined && !['owner', 'cashier'].includes(name.trim().toLowerCase()))
+      return sendError(res, 400, 'ROLE_RESERVED', 'Only Owner and Cashier roles are supported');
     if (
       name?.trim().toLowerCase() === 'owner' &&
       !req.auth!.roles.some((role) => role.toLowerCase() === 'owner')
@@ -1653,6 +1691,21 @@ rolesRouter.patch('/:id', requirePermission('roles.manage'), async (req, res, ne
           403,
           'ROLE_RESERVED',
           'Only an existing Owner can modify the Owner role',
+        );
+      }
+      if (
+        String(roles[0]!.name).toLowerCase() === 'cashier' &&
+        Array.isArray(permissionCodes) &&
+        permissionCodes.some(
+          (code) => typeof code === 'string' && cashierRestrictedPermission(code),
+        )
+      ) {
+        await connection.rollback();
+        return sendError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Owner-only permissions cannot be granted to the Cashier role',
         );
       }
       await connection.query(
@@ -1711,9 +1764,9 @@ rolesRouter.delete('/:id', requirePermission('roles.manage'), async (req, res, n
       await connection.rollback();
       return sendError(res, 404, 'NOT_FOUND', 'Role not found');
     }
-    if (String(roles[0]!.name).toLowerCase() === 'owner') {
+    if (['owner', 'cashier'].includes(String(roles[0]!.name).toLowerCase())) {
       await connection.rollback();
-      return sendError(res, 403, 'ROLE_RESERVED', 'The organization Owner role cannot be deleted');
+      return sendError(res, 403, 'ROLE_RESERVED', 'The Owner and Cashier roles cannot be deleted');
     }
     const [assigned] = await connection.query<RowDataPacket[]>(
       'SELECT 1 FROM user_roles WHERE organization_id=? AND role_id=? LIMIT 1',
@@ -1754,26 +1807,319 @@ permissionsRouter.get('/', requirePermission('permissions.view'), async (_req, r
 });
 
 export const devicesRouter = Router();
+
+// Public rate-limited pairing endpoints (never expose organization data to pending devices).
+devicesRouter.post('/pairing-requests', pairingRequestLimiter, async (req, res, next) => {
+  try {
+    const { deviceId, organizationCode, deviceName } = req.body ?? {};
+    if (
+      !validUuid(deviceId) ||
+      typeof organizationCode !== 'string' ||
+      !organizationCode.trim() ||
+      organizationCode.trim().length > 191 ||
+      (deviceName !== undefined &&
+        (typeof deviceName !== 'string' || deviceName.trim().length > 191))
+    )
+      return sendError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        'A valid device ID and restaurant pairing code are required',
+      );
+    const normalizedDeviceId = deviceId.trim().toLowerCase();
+    const normalizedCode = organizationCode.trim();
+    const label =
+      typeof deviceName === 'string' && deviceName.trim() ? deviceName.trim() : 'POS Terminal';
+    const [orgs] = await getMysqlPool().query<RowDataPacket[]>(
+      "SELECT id FROM organizations WHERE LOWER(code)=LOWER(?) AND status='active' LIMIT 1",
+      [normalizedCode],
+    );
+    if (!orgs[0])
+      return sendError(
+        res,
+        400,
+        'PAIRING_CODE_INVALID',
+        'Restaurant pairing code was not found or is inactive.',
+      );
+    const orgId = String(orgs[0].id);
+    const [existingDevice] = await getMysqlPool().query<RowDataPacket[]>(
+      'SELECT status FROM devices WHERE organization_id=? AND id=? LIMIT 1',
+      [orgId, normalizedDeviceId],
+    );
+    if (existingDevice[0]?.status === 'active') {
+      return res.json({ status: 'approved', deviceId: normalizedDeviceId });
+    }
+    const [otherOrgDevice] = await getMysqlPool().query<RowDataPacket[]>(
+      'SELECT 1 FROM devices WHERE id=? AND organization_id<>? LIMIT 1',
+      [normalizedDeviceId, orgId],
+    );
+    if (otherOrgDevice.length) {
+      return sendError(
+        res,
+        409,
+        'DEVICE_CONFLICT',
+        'This device is already registered to another restaurant.',
+      );
+    }
+    const requestToken = opaqueToken();
+    const tokenDigest = tokenHash(requestToken);
+    const at = now();
+    const deviceCode = `POS-${normalizedDeviceId.slice(0, 8).toUpperCase()}`;
+    const [existingReq] = await getMysqlPool().query<RowDataPacket[]>(
+      'SELECT id,status FROM device_pairing_requests WHERE organization_id=? AND device_id=? LIMIT 1',
+      [orgId, normalizedDeviceId],
+    );
+    if (existingReq[0]) {
+      await getMysqlPool().query(
+        `UPDATE device_pairing_requests
+         SET device_name=?,device_code=?,request_token_hash=?,status='pending',
+             branch_id=NULL,reviewed_by=NULL,reviewed_at=NULL,rejection_reason=NULL,updated_at=?
+         WHERE id=? AND organization_id=?`,
+        [label, deviceCode, tokenDigest, at, existingReq[0].id, orgId],
+      );
+      return res.json({
+        status: 'pending',
+        deviceId: normalizedDeviceId,
+        requestToken,
+      });
+    }
+    await getMysqlPool().query(
+      `INSERT INTO device_pairing_requests
+       (id,organization_id,device_id,device_code,device_name,device_type,request_token_hash,status,created_at,updated_at)
+       VALUES(?,?,?,?,?,'pos',?,'pending',?,?)`,
+      [uuid(), orgId, normalizedDeviceId, deviceCode, label, tokenDigest, at, at],
+    );
+    return res.status(201).json({
+      status: 'pending',
+      deviceId: normalizedDeviceId,
+      requestToken,
+    });
+  } catch (e) {
+    return next(e);
+  }
+});
+
+devicesRouter.post('/pairing-requests/status', pairingStatusLimiter, async (req, res, next) => {
+  try {
+    const { deviceId, requestToken } = req.body ?? {};
+    if (!validUuid(deviceId) || typeof requestToken !== 'string' || !requestToken.trim())
+      return sendError(res, 400, 'VALIDATION_ERROR', 'Device ID and pairing token are required');
+    const normalizedDeviceId = deviceId.trim().toLowerCase();
+    const [rows] = await getMysqlPool().query<RowDataPacket[]>(
+      `SELECT r.organization_id,r.status,r.request_token_hash,r.rejection_reason,d.status AS device_status
+       FROM device_pairing_requests r
+       LEFT JOIN devices d ON d.organization_id=r.organization_id AND d.id=r.device_id
+       WHERE r.device_id=? ORDER BY r.updated_at DESC LIMIT 1`,
+      [normalizedDeviceId],
+    );
+    const row = rows[0];
+    if (!row || !safeTokenEquals(String(row.request_token_hash), requestToken.trim()))
+      return sendError(res, 404, 'PAIRING_NOT_FOUND', 'Pairing request was not found');
+    const effectiveStatus =
+      row.status === 'approved' && row.device_status === 'inactive'
+        ? 'rejected'
+        : String(row.status);
+    return res.json({
+      status: effectiveStatus,
+      deviceId: normalizedDeviceId,
+      ...(effectiveStatus === 'rejected'
+        ? {
+            rejectionReason:
+              row.status === 'approved'
+                ? 'This device has been deactivated by the owner.'
+                : (row.rejection_reason ?? null),
+          }
+        : {}),
+    });
+  } catch (e) {
+    return next(e);
+  }
+});
+
 devicesRouter.use(authenticate, csrfGuard, requirePermission('devices.manage'));
 devicesRouter.get('/', async (req, res, next) => {
   try {
     const isOwner = req.auth!.roles.some((role) => role.toLowerCase() === 'owner');
     const cashier = req.auth!.roles.some((role) => role.toLowerCase() === 'cashier');
-    if (!isOwner && cashier && !req.auth!.branch) return res.json({ devices: [] });
-    const [rows] = isOwner
-      ? await getMysqlPool().query<RowDataPacket[]>(
-          'SELECT id,branch_id,device_code,name,device_type,last_seen_at,status,created_at,updated_at FROM devices WHERE organization_id=? ORDER BY name',
-          [req.auth!.org],
-        )
-      : await getMysqlPool().query<RowDataPacket[]>(
-          `SELECT DISTINCT d.id,d.branch_id,d.device_code,d.name,d.device_type,d.last_seen_at,d.status,d.created_at,d.updated_at
-           FROM devices d JOIN user_branch_access a ON a.organization_id=d.organization_id AND a.branch_id=d.branch_id
-           WHERE d.organization_id=? AND a.user_id=? ${cashier ? 'AND d.branch_id=?' : ''} ORDER BY d.name`,
-          cashier
-            ? [req.auth!.org, req.auth!.sub, req.auth!.branch]
-            : [req.auth!.org, req.auth!.sub],
-        );
-    res.json({ devices: rows });
+    if (!isOwner && cashier && !req.auth!.branch)
+      return res.json({ organizationCode: '', devices: [], pairingRequests: [], branches: [] });
+    const [[orgRows], [branchRows], [pairingRows], [deviceRows]] = await Promise.all([
+      getMysqlPool().query<RowDataPacket[]>('SELECT code FROM organizations WHERE id=? LIMIT 1', [
+        req.auth!.org,
+      ]),
+      getMysqlPool().query<RowDataPacket[]>(
+        "SELECT id,name,code FROM branches WHERE organization_id=? AND status='active' ORDER BY name",
+        [req.auth!.org],
+      ),
+      getMysqlPool().query<RowDataPacket[]>(
+        `SELECT r.id,r.device_id,r.device_code,r.device_name,r.device_type,r.status,r.branch_id,
+                b.name AS branch_name,r.rejection_reason,r.reviewed_at,r.created_at,r.updated_at
+         FROM device_pairing_requests r
+         LEFT JOIN branches b ON b.organization_id=r.organization_id AND b.id=r.branch_id
+         WHERE r.organization_id=?
+         ORDER BY FIELD(r.status,'pending','rejected','approved'), r.created_at DESC LIMIT 200`,
+        [req.auth!.org],
+      ),
+      isOwner
+        ? getMysqlPool().query<RowDataPacket[]>(
+            `SELECT d.id,d.branch_id,b.name AS branch_name,d.device_code,d.name,d.device_type,
+                    d.last_seen_at,d.status,d.created_at,d.updated_at
+             FROM devices d
+             JOIN branches b ON b.organization_id=d.organization_id AND b.id=d.branch_id
+             WHERE d.organization_id=? ORDER BY d.name`,
+            [req.auth!.org],
+          )
+        : getMysqlPool().query<RowDataPacket[]>(
+            `SELECT DISTINCT d.id,d.branch_id,b.name AS branch_name,d.device_code,d.name,d.device_type,
+                    d.last_seen_at,d.status,d.created_at,d.updated_at
+             FROM devices d
+             JOIN branches b ON b.organization_id=d.organization_id AND b.id=d.branch_id
+             JOIN user_branch_access a ON a.organization_id=d.organization_id AND a.branch_id=d.branch_id
+             WHERE d.organization_id=? AND a.user_id=? ${cashier ? 'AND d.branch_id=?' : ''} ORDER BY d.name`,
+            cashier
+              ? [req.auth!.org, req.auth!.sub, req.auth!.branch]
+              : [req.auth!.org, req.auth!.sub],
+          ),
+    ]);
+    res.json({
+      organizationCode: String(orgRows[0]?.code ?? ''),
+      devices: deviceRows,
+      pairingRequests: pairingRows,
+      branches: branchRows,
+    });
+  } catch (e) {
+    return next(e);
+  }
+});
+devicesRouter.post('/pairing-requests/:id/approve', async (req, res, next) => {
+  const connection = await getMysqlPool().getConnection();
+  try {
+    const { branchId, name } = req.body ?? {};
+    if (
+      typeof branchId !== 'string' ||
+      !branchId.trim() ||
+      (name !== undefined && (typeof name !== 'string' || !name.trim() || name.trim().length > 191))
+    )
+      return sendError(res, 400, 'VALIDATION_ERROR', 'A valid branch is required to approve');
+    if (!(await assertBranchAccess(req.auth!, branchId.trim())))
+      return sendError(res, 403, 'BRANCH_DENIED', 'Branch access denied');
+    await connection.beginTransaction();
+    const [reqRows] = await connection.query<RowDataPacket[]>(
+      'SELECT id,device_id,device_code,device_name,device_type,status FROM device_pairing_requests WHERE organization_id=? AND id=? FOR UPDATE',
+      [req.auth!.org, pathId(req)],
+    );
+    const pairReq = reqRows[0];
+    if (!pairReq) {
+      await connection.rollback();
+      return sendError(res, 404, 'NOT_FOUND', 'Pairing request not found');
+    }
+    if (pairReq.status !== 'pending') {
+      await connection.rollback();
+      return sendError(res, 409, 'CONFLICT', 'Only pending requests can be approved');
+    }
+    const [branches] = await connection.query<RowDataPacket[]>(
+      "SELECT id FROM branches WHERE organization_id=? AND id=? AND status='active' LIMIT 1",
+      [req.auth!.org, branchId.trim()],
+    );
+    if (!branches[0]) {
+      await connection.rollback();
+      return sendError(res, 400, 'BRANCH_INVALID', 'Selected branch is not active');
+    }
+    const finalName =
+      typeof name === 'string' && name.trim() ? name.trim() : String(pairReq.device_name);
+    const deviceId = String(pairReq.device_id);
+    let deviceCode = String(pairReq.device_code);
+    const at = now();
+    const [existingDevice] = await connection.query<RowDataPacket[]>(
+      'SELECT id,organization_id FROM devices WHERE id=? LIMIT 1 FOR UPDATE',
+      [deviceId],
+    );
+    if (existingDevice[0]) {
+      if (String(existingDevice[0].organization_id) !== req.auth!.org) {
+        await connection.rollback();
+        return sendError(res, 409, 'DEVICE_CONFLICT', 'Device belongs to another organization');
+      }
+      await connection.query(
+        "UPDATE devices SET branch_id=?,name=?,status='active',updated_at=? WHERE organization_id=? AND id=?",
+        [branchId.trim(), finalName, at, req.auth!.org, deviceId],
+      );
+    } else {
+      const [codeRows] = await connection.query<RowDataPacket[]>(
+        'SELECT 1 FROM devices WHERE organization_id=? AND device_code=? LIMIT 1',
+        [req.auth!.org, deviceCode],
+      );
+      if (codeRows.length) deviceCode = `${deviceCode}-${uuid().slice(0, 4).toUpperCase()}`;
+      await connection.query(
+        "INSERT INTO devices(id,organization_id,branch_id,device_code,name,device_type,status,created_at,updated_at) VALUES(?,?,?,?,?,?,'active',?,?)",
+        [
+          deviceId,
+          req.auth!.org,
+          branchId.trim(),
+          deviceCode,
+          finalName,
+          String(pairReq.device_type || 'pos'),
+          at,
+          at,
+        ],
+      );
+    }
+    await connection.query(
+      "UPDATE device_pairing_requests SET status='approved',branch_id=?,device_name=?,device_code=?,approved_device_id=?,reviewed_by=?,reviewed_at=?,rejection_reason=NULL,updated_at=? WHERE organization_id=? AND id=?",
+      [
+        branchId.trim(),
+        finalName,
+        deviceCode,
+        deviceId,
+        req.auth!.sub,
+        at,
+        at,
+        req.auth!.org,
+        pathId(req),
+      ],
+    );
+    await connection.commit();
+    await audit(req.auth!.org, req.auth!.sub, 'devices.pairing.approved', 'device', deviceId, {
+      branchId: branchId.trim(),
+      requestId: pathId(req),
+    });
+    res.json({
+      id: deviceId,
+      branchId: branchId.trim(),
+      name: finalName,
+      deviceCode,
+      status: 'active',
+    });
+  } catch (e) {
+    await connection.rollback();
+    return next(e);
+  } finally {
+    connection.release();
+  }
+});
+devicesRouter.post('/pairing-requests/:id/reject', async (req, res, next) => {
+  try {
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 500)
+        : null;
+    const at = now();
+    const [result] = await getMysqlPool().query(
+      "UPDATE device_pairing_requests SET status='rejected',rejection_reason=?,reviewed_by=?,reviewed_at=?,updated_at=? WHERE organization_id=? AND id=? AND status='pending'",
+      [reason, req.auth!.sub, at, at, req.auth!.org, pathId(req)],
+    );
+    if (!(result as { affectedRows: number }).affectedRows)
+      return sendError(res, 404, 'NOT_FOUND', 'Pending pairing request not found');
+    await audit(
+      req.auth!.org,
+      req.auth!.sub,
+      'devices.pairing.rejected',
+      'device_pairing_request',
+      pathId(req),
+      {
+        reason,
+      },
+    );
+    res.json({ id: pathId(req), status: 'rejected', rejectionReason: reason });
   } catch (e) {
     return next(e);
   }
@@ -1809,10 +2155,11 @@ devicesRouter.post('/', async (req, res, next) => {
 });
 devicesRouter.patch('/:id', async (req, res, next) => {
   try {
-    const { name, status } = req.body ?? {};
+    const { name, status, branchId } = req.body ?? {};
     if (
       (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 191)) ||
-      (status !== undefined && !['active', 'inactive'].includes(status))
+      (status !== undefined && !['active', 'inactive'].includes(status)) ||
+      (branchId !== undefined && (typeof branchId !== 'string' || !branchId.trim()))
     )
       return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid device fields');
     const at = now();
@@ -1821,21 +2168,36 @@ devicesRouter.patch('/:id', async (req, res, next) => {
       [req.auth!.org, pathId(req)],
     );
     if (!devices[0]) return sendError(res, 404, 'NOT_FOUND', 'Device not found');
-    if (!(await assertBranchAccess(req.auth!, String(devices[0].branch_id))))
+    const previousBranch = String(devices[0].branch_id);
+    if (!(await assertBranchAccess(req.auth!, previousBranch)))
       return sendError(res, 403, 'BRANCH_DENIED', 'Device branch access denied');
+    const nextBranch = typeof branchId === 'string' && branchId.trim() ? branchId.trim() : null;
+    if (nextBranch) {
+      if (!(await assertBranchAccess(req.auth!, nextBranch)))
+        return sendError(res, 403, 'BRANCH_DENIED', 'Target branch access denied');
+      const [validBranch] = await getMysqlPool().query<RowDataPacket[]>(
+        "SELECT id FROM branches WHERE organization_id=? AND id=? AND status='active' LIMIT 1",
+        [req.auth!.org, nextBranch],
+      );
+      if (!validBranch[0])
+        return sendError(res, 400, 'BRANCH_INVALID', 'Target branch is not active');
+    }
     const [result] = await getMysqlPool().query(
-      'UPDATE devices SET name=COALESCE(?,name),status=COALESCE(?,status),updated_at=? WHERE organization_id=? AND id=?',
-      [name?.trim() ?? null, status ?? null, at, req.auth!.org, pathId(req)],
+      'UPDATE devices SET name=COALESCE(?,name),status=COALESCE(?,status),branch_id=COALESCE(?,branch_id),updated_at=? WHERE organization_id=? AND id=?',
+      [name?.trim() ?? null, status ?? null, nextBranch, at, req.auth!.org, pathId(req)],
     );
     if (!(result as { affectedRows: number }).affectedRows)
       return sendError(res, 404, 'NOT_FOUND', 'Device not found');
-    if (status === 'inactive')
+    if (status === 'inactive' || (nextBranch && nextBranch !== previousBranch))
       await getMysqlPool().query(
         'UPDATE auth_sessions SET revoked_at=?,updated_at=? WHERE organization_id=? AND device_id=? AND revoked_at IS NULL',
         [at, at, req.auth!.org, pathId(req)],
       );
-    await audit(req.auth!.org, req.auth!.sub, 'devices.updated', 'device', pathId(req), { status });
-    res.json({ id: pathId(req), name, status });
+    await audit(req.auth!.org, req.auth!.sub, 'devices.updated', 'device', pathId(req), {
+      status,
+      branchId: nextBranch ?? undefined,
+    });
+    res.json({ id: pathId(req), name, status, branchId: nextBranch ?? previousBranch });
   } catch (e) {
     return next(e);
   }

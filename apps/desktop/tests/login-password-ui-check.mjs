@@ -38,6 +38,14 @@ const server = await createServer({
             export async function refreshGrantWhenOnline(session) { return session; }
             export function installDesktopSessionRefresh() { return () => {}; }
             export async function signOut() {}
+            export async function requestDevicePairing(input) {
+              window.__pairingReq = input;
+              return { status: 'pending', deviceId: input.deviceId, requestToken: 'tok-123' };
+            }
+            export async function checkDevicePairingStatus() {
+              if (window.__approvePairing) return { status: 'approved' };
+              return { status: 'pending' };
+            }
             export async function signIn(credentials) {
               window.__loginCalls = window.__loginCalls || [];
               window.__loginCalls.push(credentials);
@@ -123,32 +131,39 @@ try {
     (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value;
 
   await send('Page.navigate', { url: `http://127.0.0.1:${port}/login-password-check` });
-  await until(() => evaluate('!!document.querySelector(\'input[name="deviceId"]\')'));
+  await until(() => evaluate('!!document.querySelector(\'input[name="organizationCode"]\')'));
 
-  // 0. Fresh unpaired state: shows device pairing screen, no org code or login inputs yet.
+  // 0. Fresh unpaired terminal auto-generates UUID and shows approval request form (no manual Device ID input).
   const pairingCheck = await evaluate(`(() => ({
-    hasEmail: !!document.querySelector('input[name="email"]'),
+    hasManualDeviceId: !!document.querySelector('input[name="deviceId"]'),
     hasOrgCode: !!document.querySelector('input[name="organizationCode"]'),
-    hasDeviceInput: !!document.querySelector('input[name="deviceId"]'),
+    hasDeviceName: !!document.querySelector('input[name="deviceName"]'),
+    hasEmail: !!document.querySelector('input[name="email"]'),
+    terminalBar: document.querySelector('.login-device-bar span')?.textContent?.trim(),
   }))()`);
-  assert.deepEqual(pairingCheck, { hasEmail: false, hasOrgCode: false, hasDeviceInput: true });
+  assert.equal(pairingCheck.hasManualDeviceId, false);
+  assert.equal(pairingCheck.hasOrgCode, true);
+  assert.equal(pairingCheck.hasDeviceName, true);
+  assert.equal(pairingCheck.hasEmail, false);
+  assert.match(pairingCheck.terminalBar, /^Terminal [0-9A-F]{8}$/);
 
-  // Invalid Device ID shows inline error.
+  // Submit pairing request -> transitions to pending approval screen.
   await evaluate(`(() => {
-    const el = document.querySelector('input[name="deviceId"]');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'not-a-uuid');
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+    const setVal = (el, v) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    setVal(document.querySelector('input[name="organizationCode"]'), 'ALPHA');
+    setVal(document.querySelector('input[name="deviceName"]'), 'Front Counter');
     document.querySelector('.login-form').requestSubmit();
   })()`);
-  await until(() => evaluate('!!document.querySelector(\'[role="alert"]\')'));
+  await until(() =>
+    evaluate('document.querySelector("h1")?.textContent === "Waiting for Owner approval"'),
+  );
 
-  // Valid Device ID transitions to email/password-only staff login.
-  await evaluate(`(() => {
-    const el = document.querySelector('input[name="deviceId"]');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, '89bca3cd-aa2f-46b1-b059-083323ccef1e');
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('.login-form').requestSubmit();
-  })()`);
+  // Owner approves -> checking status opens clean empty email/password login.
+  await evaluate('window.__approvePairing = true');
+  await evaluate('document.querySelector(".button-primary").click()');
   await until(() => evaluate('!!document.querySelector(\'input[name="password"]\')'));
 
   const loginFields = await evaluate(`(() => ({
@@ -158,7 +173,7 @@ try {
     hasOrgCode: !!document.querySelector('input[name="organizationCode"]'),
     hasIdentifier: !!document.querySelector('input[name="identifier"]'),
     hasBranchSelect: !!document.querySelector('select'),
-    deviceLabel: document.querySelector('.login-device-bar span')?.textContent?.trim(),
+    hasTerminalBar: /^Terminal [0-9A-F]{8}$/.test(document.querySelector('.login-device-bar span')?.textContent?.trim() || ''),
   }))()`);
   assert.deepEqual(loginFields, {
     hasEmail: true,
@@ -167,7 +182,7 @@ try {
     hasOrgCode: false,
     hasIdentifier: false,
     hasBranchSelect: false,
-    deviceLabel: 'Device 89BCA3CD',
+    hasTerminalBar: true,
   });
 
   // 1. Default state: hidden, accessible button attributes, right-side positioning.
@@ -330,17 +345,8 @@ try {
   );
   assert.deepEqual(afterLogout, { type: 'password', pressed: 'false' });
 
-  // 6. Change device + cancel returns to staff login without losing paired device.
-  await evaluate("document.querySelector('.login-link-button').click()");
-  await until(() => evaluate('!!document.querySelector(\'input[name="deviceId"]\')'));
-  await evaluate(`(() => {
-    const cancel = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Cancel');
-    cancel.click();
-  })()`);
-  await until(() => evaluate('!!document.querySelector(\'input[name="email"]\')'));
-
   console.log(
-    'Login password toggle & device pairing UI checks passed (pairing + email-only + 360px mobile + login + logout reset).',
+    'Login password toggle & approval pairing UI checks passed (auto-UUID request + pending + approved email-only + 360px mobile + login + logout reset).',
   );
 } finally {
   socket?.close();

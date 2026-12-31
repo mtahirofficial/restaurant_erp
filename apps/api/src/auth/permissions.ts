@@ -1,8 +1,15 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 
-export const cashierRestrictedPermission = (code: string) =>
-  /^(reports|users|roles|permissions|branches|devices)\./.test(code) ||
-  code === 'purchases.reports.view';
+export const OWNER_ONLY_PERMISSIONS = [
+  'branches.assign',
+  'devices.manage',
+  'roles.manage',
+  'users.delete',
+] as const;
+
+const ownerOnlyPermissionSet = new Set<string>(OWNER_ONLY_PERMISSIONS);
+
+export const cashierRestrictedPermission = (code: string) => ownerOnlyPermissionSet.has(code);
 
 export async function loadUserAccess(pool: Pool, organizationId: string, userId: string) {
   const [[roles], [permissions]] = await Promise.all([

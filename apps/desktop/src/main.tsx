@@ -2,22 +2,36 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { isTauri } from '@tauri-apps/api/core';
 import {
+  checkDevicePairingStatus,
   refreshGrantWhenOnline,
   installDesktopSessionRefresh,
+  requestDevicePairing,
   signIn,
   signOut,
   ApiUnavailableError,
   type CachedAuth,
 } from './auth';
-import { getPairedDeviceId, setPairedDeviceId, shortDeviceLabel } from './device-config';
+import {
+  getPairingMetadata,
+  resetPairingToUnpaired,
+  savePendingPairing,
+  shortDeviceLabel,
+  type DevicePairingState,
+} from './device-config';
 import { PosApp } from './pos/PosApp';
 import './style.css';
 
 function App() {
   const [desktopRuntime, setDesktopRuntime] = React.useState(() => isTauri());
-  const [pairedDeviceId, setPairedDeviceIdState] = React.useState(() => getPairedDeviceId());
-  const [editingDevice, setEditingDevice] = React.useState(false);
-  const [deviceError, setDeviceError] = React.useState('');
+  const initialPairing = React.useMemo(() => getPairingMetadata(), []);
+  const [terminalId] = React.useState(initialPairing.deviceId);
+  const [pairingState, setPairingState] = React.useState<DevicePairingState>(initialPairing.state);
+  const [requestToken, setRequestToken] = React.useState(initialPairing.requestToken);
+  const [pairingOrgCode, setPairingOrgCode] = React.useState(initialPairing.organizationCode);
+  const [pairingDeviceName, setPairingDeviceName] = React.useState(initialPairing.deviceName);
+  const [rejectionReason, setRejectionReason] = React.useState(initialPairing.rejectionReason);
+  const [pairingBusy, setPairingBusy] = React.useState(false);
+  const [pairingError, setPairingError] = React.useState('');
   const [message, setMessage] = React.useState('Sign in with your staff email and password.');
   const [cached, setCached] = React.useState<CachedAuth | null>(null);
   const sessionRef = React.useRef<CachedAuth | null>(null);
@@ -45,7 +59,8 @@ function App() {
   const [showPassword, setShowPassword] = React.useState(false);
   const emailId = React.useId();
   const passwordId = React.useId();
-  const deviceInputId = React.useId();
+  const orgCodeId = React.useId();
+  const deviceNameId = React.useId();
   React.useEffect(() => {
     if (!isTauri()) {
       setDesktopRuntime(false);
@@ -54,6 +69,49 @@ function App() {
     }
     setDesktopRuntime(true);
   }, []);
+
+  const pollPairingStatus = React.useCallback(async () => {
+    if (pairingState !== 'pending' || !requestToken || !navigator.onLine) return;
+    setPairingError('');
+    try {
+      const result = await checkDevicePairingStatus({ deviceId: terminalId, requestToken });
+      if (result.status === 'approved') {
+        savePendingPairing({
+          deviceId: terminalId,
+          organizationCode: pairingOrgCode,
+          deviceName: pairingDeviceName || 'POS Terminal',
+          status: 'approved',
+        });
+        setRequestToken('');
+        setRejectionReason('');
+        setPairingState('approved');
+        setMessage('Device approved. Sign in with your staff email and password.');
+      } else if (result.status === 'rejected') {
+        savePendingPairing({
+          deviceId: terminalId,
+          organizationCode: pairingOrgCode,
+          deviceName: pairingDeviceName || 'POS Terminal',
+          status: 'rejected',
+          rejectionReason: result.rejectionReason ?? null,
+        });
+        setRequestToken('');
+        setRejectionReason(result.rejectionReason ?? '');
+        setPairingState('rejected');
+      }
+    } catch (cause) {
+      if (!(cause instanceof ApiUnavailableError)) {
+        setPairingError(cause instanceof Error ? cause.message : 'Could not check status.');
+      }
+    }
+  }, [pairingDeviceName, pairingOrgCode, pairingState, requestToken, terminalId]);
+
+  React.useEffect(() => {
+    if (pairingState !== 'pending' || !requestToken) return;
+    void pollPairingStatus();
+    const timer = window.setInterval(() => void pollPairingStatus(), 5_000);
+    return () => window.clearInterval(timer);
+  }, [pairingState, pollPairingStatus, requestToken]);
+
   React.useEffect(() => {
     const reconnect = () => {
       if (cached) {
@@ -94,18 +152,44 @@ function App() {
     return () => window.clearInterval(timer);
   }, [cached]);
 
-  function submitDevicePairing(event: React.FormEvent<HTMLFormElement>) {
+  async function submitPairingRequest(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setDeviceError('');
+    if (pairingBusy) return;
+    setPairingError('');
+    setPairingBusy(true);
     const fields = new FormData(event.currentTarget);
+    const orgCode = String(fields.get('organizationCode') ?? '').trim();
+    const deviceName = String(fields.get('deviceName') ?? '').trim() || 'POS Terminal';
     try {
-      const saved = setPairedDeviceId(String(fields.get('deviceId') ?? ''));
-      setPairedDeviceIdState(saved);
-      setEditingDevice(false);
-      setError('');
-      setMessage('Device paired. Sign in with your staff email and password.');
+      if (!navigator.onLine) throw new ApiUnavailableError();
+      const result = await requestDevicePairing({
+        deviceId: terminalId,
+        organizationCode: orgCode,
+        deviceName,
+      });
+      setPairingOrgCode(orgCode);
+      setPairingDeviceName(deviceName);
+      savePendingPairing({
+        deviceId: terminalId,
+        organizationCode: orgCode,
+        deviceName,
+        requestToken: result.requestToken,
+        status: result.status,
+      });
+      if (result.status === 'approved') {
+        setRequestToken('');
+        setRejectionReason('');
+        setPairingState('approved');
+        setMessage('Device approved. Sign in with your staff email and password.');
+      } else {
+        setRequestToken(result.requestToken ?? '');
+        setRejectionReason('');
+        setPairingState('pending');
+      }
     } catch (cause) {
-      setDeviceError(cause instanceof Error ? cause.message : 'Enter a valid Device ID.');
+      setPairingError(cause instanceof Error ? cause.message : 'Could not submit pairing request.');
+    } finally {
+      setPairingBusy(false);
     }
   }
 
@@ -166,52 +250,148 @@ function App() {
       />
     );
 
-  if (!pairedDeviceId || editingDevice)
+  if (pairingState === 'unpaired')
     return (
-      <main key="device-pairing" className="login-shell">
+      <main key="device-request" className="login-shell">
         <section className="login-panel">
           <div className="brand-mark">R</div>
           <p className="eyebrow">DEVICE SETUP</p>
-          <h1>Pair this POS device</h1>
+          <h1>Pair this POS terminal</h1>
           <p className="muted">
-            Enter the registered Device ID provided by your restaurant owner. Staff will sign in
-            with email and password after pairing.
+            This computer generated a unique terminal ID automatically. Enter your restaurant
+            pairing code to request Owner approval.
           </p>
-          <form key="device-pairing-form" className="login-form" onSubmit={submitDevicePairing}>
-            <label htmlFor={deviceInputId}>
-              Device ID
+          <form
+            key="device-request-form"
+            className="login-form"
+            onSubmit={(e) => void submitPairingRequest(e)}
+          >
+            <label htmlFor={orgCodeId}>
+              Restaurant pairing code
               <input
-                key="device-id-input"
-                id={deviceInputId}
-                name="deviceId"
-                defaultValue={pairedDeviceId}
-                placeholder="Enter registered Device ID"
+                key="pairing-org-input"
+                id={orgCodeId}
+                name="organizationCode"
+                defaultValue={pairingOrgCode}
+                placeholder="Shown in Owner Settings → POS Devices"
                 required
                 autoComplete="off"
                 spellCheck={false}
               />
             </label>
-            {deviceError && (
+            <label htmlFor={deviceNameId}>
+              Terminal name
+              <input
+                key="pairing-name-input"
+                id={deviceNameId}
+                name="deviceName"
+                defaultValue={pairingDeviceName}
+                placeholder="e.g. Front Counter POS"
+                maxLength={191}
+                autoComplete="off"
+              />
+            </label>
+            {pairingError && (
               <p role="alert" className="error-banner">
-                {deviceError}
+                {pairingError}
               </p>
             )}
-            <button type="submit" className="button button-primary button-wide">
-              Save device &amp; continue
+            <button
+              type="submit"
+              className="button button-primary button-wide"
+              disabled={pairingBusy}
+            >
+              {pairingBusy ? 'Submitting request…' : 'Request Owner approval'}
             </button>
-            {pairedDeviceId && (
-              <button
-                type="button"
-                className="button button-secondary button-wide"
-                onClick={() => {
-                  setDeviceError('');
-                  setEditingDevice(false);
-                }}
-              >
-                Cancel
-              </button>
-            )}
           </form>
+          <div className="login-device-bar">
+            <span title={`Terminal UUID: ${terminalId}`}>
+              Terminal {shortDeviceLabel(terminalId)}
+            </span>
+          </div>
+        </section>
+      </main>
+    );
+
+  if (pairingState === 'pending')
+    return (
+      <main key="device-pending" className="login-shell">
+        <section className="login-panel">
+          <div className="brand-mark">R</div>
+          <p className="eyebrow">APPROVAL PENDING</p>
+          <h1>Waiting for Owner approval</h1>
+          <p className="muted">
+            Your restaurant owner can approve terminal{' '}
+            <strong>{shortDeviceLabel(terminalId)}</strong> in{' '}
+            <strong>Settings → POS Devices</strong>. Staff sign-in opens automatically once
+            approved.
+          </p>
+          {pairingError && (
+            <p role="alert" className="error-banner">
+              {pairingError}
+            </p>
+          )}
+          <div className="login-form">
+            <button
+              type="button"
+              className="button button-primary button-wide"
+              onClick={() => void pollPairingStatus()}
+            >
+              Check approval status
+            </button>
+            <button
+              type="button"
+              className="button button-secondary button-wide"
+              onClick={() => {
+                resetPairingToUnpaired();
+                setRequestToken('');
+                setPairingError('');
+                setPairingState('unpaired');
+              }}
+            >
+              Edit request
+            </button>
+          </div>
+          <div className="login-device-bar">
+            <span title={`Terminal UUID: ${terminalId}`}>
+              Terminal {shortDeviceLabel(terminalId)} · {pairingDeviceName || 'POS Terminal'}
+            </span>
+          </div>
+        </section>
+      </main>
+    );
+
+  if (pairingState === 'rejected')
+    return (
+      <main key="device-rejected" className="login-shell">
+        <section className="login-panel">
+          <div className="brand-mark">R</div>
+          <p className="eyebrow">ACCESS NOT APPROVED</p>
+          <h1>Device not authorized</h1>
+          <p className="muted">
+            {rejectionReason
+              ? rejectionReason
+              : 'This terminal request was rejected by the restaurant owner.'}
+          </p>
+          <div className="login-form">
+            <button
+              type="button"
+              className="button button-primary button-wide"
+              onClick={() => {
+                resetPairingToUnpaired();
+                setRejectionReason('');
+                setPairingError('');
+                setPairingState('unpaired');
+              }}
+            >
+              Submit new request
+            </button>
+          </div>
+          <div className="login-device-bar">
+            <span title={`Terminal UUID: ${terminalId}`}>
+              Terminal {shortDeviceLabel(terminalId)}
+            </span>
+          </div>
         </section>
       </main>
     );
@@ -223,7 +403,7 @@ function App() {
         <p className="eyebrow">RESTAURANT POS</p>
         <h1>Welcome back</h1>
         <p className="muted">{message}</p>
-        <form key="staff-login-form" className="login-form" onSubmit={submit}>
+        <form key="staff-login-form" className="login-form" onSubmit={(e) => void submit(e)}>
           <label htmlFor={emailId}>
             Email
             <input
@@ -239,6 +419,7 @@ function App() {
             Password
             <span className="password-field">
               <input
+                key="staff-password-input"
                 id={passwordId}
                 name="password"
                 type={showPassword ? 'text' : 'password'}
@@ -297,20 +478,9 @@ function App() {
           </button>
         </form>
         <div className="login-device-bar">
-          <span title={`Paired device ID: ${pairedDeviceId}`}>
-            Device {shortDeviceLabel(pairedDeviceId)}
+          <span title={`Terminal UUID: ${terminalId}`}>
+            Terminal {shortDeviceLabel(terminalId)}
           </span>
-          <button
-            type="button"
-            className="login-link-button"
-            onClick={() => {
-              setDeviceError('');
-              setError('');
-              setEditingDevice(true);
-            }}
-          >
-            Change device
-          </button>
         </div>
         <p className="login-footnote">
           <span className={navigator.onLine ? 'status-dot online' : 'status-dot offline'} />

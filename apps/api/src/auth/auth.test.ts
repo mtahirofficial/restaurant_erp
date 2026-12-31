@@ -10,6 +10,7 @@ import {
 import { migrateSqlite } from '../db/migrate.js';
 import { hasPermission, isBranchAuthorized, isSessionAuthorized } from './middleware.js';
 import { createOfflineGrant } from './offline-grant.js';
+import { cashierRestrictedPermission, OWNER_ONLY_PERMISSIONS } from './permissions.js';
 import { loginThrottleDetails, resolveLoginLookupMode } from './routes.js';
 import {
   hashPassword,
@@ -295,4 +296,30 @@ test('login lookup mode resolves org from email for web and paired desktop sign-
     }),
     'legacy_desktop',
   );
+});
+
+test('two-role policy restricts only the four Owner-only permissions from Cashier', () => {
+  assert.deepEqual([...OWNER_ONLY_PERMISSIONS].sort(), [
+    'branches.assign',
+    'devices.manage',
+    'roles.manage',
+    'users.delete',
+  ]);
+  for (const code of OWNER_ONLY_PERMISSIONS) {
+    assert.equal(cashierRestrictedPermission(code), true, code);
+  }
+  for (const code of [
+    'reports.view',
+    'reports.export',
+    'users.view',
+    'users.create',
+    'users.update',
+    'roles.view',
+    'permissions.view',
+    'purchases.reports.view',
+    'pos.access',
+    'inventory.view',
+  ]) {
+    assert.equal(cashierRestrictedPermission(code), false, code);
+  }
 });

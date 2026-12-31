@@ -54,9 +54,19 @@ export interface PosVariant {
   name: string;
   productName: string;
   productType: string;
+  kitchenPrintEnabled?: boolean;
   priceMinor: number;
   available: boolean;
   modifierGroups?: ModifierGroupCatalog[];
+}
+
+export interface PosDiscountPreset {
+  id: string;
+  code: string;
+  name: string;
+  discountType: 'fixed' | 'percent';
+  value: string;
+  maxDiscountMinor: string | null;
 }
 
 export interface PosTable {
@@ -196,7 +206,40 @@ export async function loadPosData(grant: OfflineGrant, accessToken: string | nul
           (body as { error?: { message?: string } } | null)?.error?.message ??
             `POS API returned ${response.status}.`,
         );
-      return body as Awaited<ReturnType<typeof loadPosDataLocal>>;
+      const result = body as Awaited<ReturnType<typeof loadPosDataLocal>>;
+      // Keep local SQLite discount_presets and kitchen_print_enabled synced for offline POS use.
+      if (Array.isArray(result.discountPresets)) {
+        void initializeLocalDatabase()
+          .then(async (db) => {
+            const at = now();
+            await db.execute('DELETE FROM discount_presets WHERE organization_id=?', [
+              grant.organizationId,
+            ]);
+            for (const preset of result.discountPresets ?? []) {
+              await db.execute(
+                `INSERT OR REPLACE INTO discount_presets
+                 (id,organization_id,code,name,discount_type,value,max_discount_minor,is_active,created_at,updated_at)
+                 VALUES(?,?,?,?,?,?,?,1,?,?)`,
+                [
+                  preset.id,
+                  grant.organizationId,
+                  preset.code,
+                  preset.name,
+                  preset.discountType,
+                  Number(preset.value),
+                  preset.maxDiscountMinor == null ? null : Number(preset.maxDiscountMinor),
+                  at,
+                  at,
+                ],
+              );
+            }
+          })
+          .catch(() => undefined);
+      }
+      return {
+        ...result,
+        discountPresets: Array.isArray(result.discountPresets) ? result.discountPresets : [],
+      };
     } catch (error) {
       if (!(error instanceof TypeError)) throw error;
       // A network outage may use the previously provisioned local SQLite snapshot.
@@ -240,26 +283,37 @@ async function loadPosDataLocal(grant: OfflineGrant) {
     'SELECT id,name FROM product_categories WHERE organization_id=? ORDER BY sort_order,name',
     [organizationId],
   );
-  const catalogRows = await database.select<
-    {
-      id: string;
-      product_id: string;
-      category_id: string | null;
-      category_name: string | null;
-      code: string;
-      name: string;
-      product_name: string;
-      product_type: string;
-      price_minor: number;
-    }[]
-  >(
-    `SELECT v.id,p.id product_id,p.category_id,c.name category_name,v.code,v.name,
-      p.name product_name,p.product_type,v.price_minor
-     FROM products p JOIN product_variants v ON v.organization_id=p.organization_id AND v.product_id=p.id
-     LEFT JOIN product_categories c ON c.organization_id=p.organization_id AND c.id=p.category_id
-     WHERE p.organization_id=? AND p.is_active=1 AND v.is_active=1 ORDER BY c.sort_order,c.name,p.name,v.name`,
-    [organizationId],
-  );
+  let catalogRows: {
+    id: string;
+    product_id: string;
+    category_id: string | null;
+    category_name: string | null;
+    code: string;
+    name: string;
+    product_name: string;
+    product_type: string;
+    kitchen_print_enabled?: number;
+    price_minor: number;
+  }[];
+  try {
+    catalogRows = await database.select(
+      `SELECT v.id,p.id product_id,p.category_id,c.name category_name,v.code,v.name,
+        p.name product_name,p.product_type,p.kitchen_print_enabled,v.price_minor
+       FROM products p JOIN product_variants v ON v.organization_id=p.organization_id AND v.product_id=p.id
+       LEFT JOIN product_categories c ON c.organization_id=p.organization_id AND c.id=p.category_id
+       WHERE p.organization_id=? AND p.is_active=1 AND v.is_active=1 ORDER BY c.sort_order,c.name,p.name,v.name`,
+      [organizationId],
+    );
+  } catch {
+    catalogRows = await database.select(
+      `SELECT v.id,p.id product_id,p.category_id,c.name category_name,v.code,v.name,
+        p.name product_name,p.product_type,v.price_minor
+       FROM products p JOIN product_variants v ON v.organization_id=p.organization_id AND v.product_id=p.id
+       LEFT JOIN product_categories c ON c.organization_id=p.organization_id AND c.id=p.category_id
+       WHERE p.organization_id=? AND p.is_active=1 AND v.is_active=1 ORDER BY c.sort_order,c.name,p.name,v.name`,
+      [organizationId],
+    );
+  }
   const products: PosVariant[] = [];
   const modifierGroupsByProduct = new Map<string, ModifierGroupCatalog[]>();
   try {
@@ -361,6 +415,7 @@ async function loadPosDataLocal(grant: OfflineGrant) {
       name: row.name,
       productName: row.product_name,
       productType: row.product_type,
+      kitchenPrintEnabled: Number(row.kitchen_print_enabled ?? 0) === 1,
       priceMinor: row.price_minor,
       available,
       modifierGroups: modifierGroupsByProduct.get(row.product_id) ?? [],
@@ -382,6 +437,33 @@ async function loadPosDataLocal(grant: OfflineGrant) {
     'SELECT id,name,rate_basis_points FROM tax_rates WHERE organization_id=? ORDER BY name',
     [organizationId],
   );
+  let discountPresets: PosDiscountPreset[] = [];
+  try {
+    const rows = await database.select<
+      {
+        id: string;
+        code: string;
+        name: string;
+        discount_type: 'fixed' | 'percent';
+        value: number;
+        max_discount_minor: number | null;
+      }[]
+    >(
+      `SELECT id,code,name,discount_type,value,max_discount_minor
+       FROM discount_presets WHERE organization_id=? AND is_active=1 ORDER BY name`,
+      [organizationId],
+    );
+    discountPresets = rows.map((p) => ({
+      id: p.id,
+      code: p.code,
+      name: p.name,
+      discountType: p.discount_type,
+      value: String(p.value),
+      maxDiscountMinor: p.max_discount_minor == null ? null : String(p.max_discount_minor),
+    }));
+  } catch {
+    discountPresets = [];
+  }
   const drafts = await database.select<
     {
       id: string;
@@ -445,6 +527,7 @@ async function loadPosDataLocal(grant: OfflineGrant) {
       name: rate.name,
       rateBasisPoints: rate.rate_basis_points,
     })),
+    discountPresets,
     drafts,
     finalizedOrders: finalizedOrders.map((order) => ({ ...order, invoice_snapshot: null })),
     kitchenPrintJobs,

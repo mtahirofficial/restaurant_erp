@@ -776,6 +776,7 @@ export function ManagementPage({
         variantName: fields.get('variantName'),
         priceMinor: priceToMinor(String(fields.get('price'))),
         categoryName: String(fields.get('category') ?? '').trim(),
+        kitchenPrintEnabled: fields.get('kitchenPrintEnabled') === 'on',
       });
       setVariantId(result.variantId);
       setProductForm(false);
@@ -923,6 +924,10 @@ export function ManagementPage({
                 <option key={category.id} value={category.name} />
               ))}
             </datalist>
+          </label>
+          <label className="form-checkbox">
+            <input name="kitchenPrintEnabled" type="checkbox" />
+            <span>Send to kitchen print</span>
           </label>
           <div className="management-form-actions">
             <button type="button" onClick={() => setProductForm(false)} disabled={busy}>

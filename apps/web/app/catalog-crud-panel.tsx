@@ -16,6 +16,7 @@ type ProductRow = {
   name: string;
   categoryName: string;
   isActive: boolean;
+  kitchenPrintEnabled?: boolean;
   variants: VariantRow[];
 };
 type IngredientRow = {
@@ -93,6 +94,7 @@ export function ProductsManagerPanel({
       await workspaceRequest(`management/products/${editingProduct.id}`, 'PATCH', {
         name: String(form.get('name') ?? '').trim(),
         categoryName: String(form.get('categoryName') ?? '').trim(),
+        kitchenPrintEnabled: form.get('kitchenPrintEnabled') === 'on',
       });
       setNotice('Product updated.');
       setEditingProduct(null);
@@ -205,6 +207,12 @@ export function ProductsManagerPanel({
                 <span className={p.isActive ? 'status-pill ok' : 'status-pill'}>
                   {p.isActive ? 'active' : 'inactive'}
                 </span>
+                {p.kitchenPrintEnabled && (
+                  <>
+                    {' '}
+                    <span className="status-pill ok">kitchen print</span>
+                  </>
+                )}
               </div>
               {canEdit && (
                 <div className="form-actions">
@@ -319,6 +327,14 @@ export function ProductsManagerPanel({
                 maxLength={191}
                 defaultValue={editingProduct.categoryName}
               />
+            </label>
+            <label className="form-checkbox">
+              <input
+                name="kitchenPrintEnabled"
+                type="checkbox"
+                defaultChecked={Boolean(editingProduct.kitchenPrintEnabled)}
+              />
+              <span>Send to kitchen print</span>
             </label>
             <div className="form-actions">
               <button disabled={busy}>Save product</button>

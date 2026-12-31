@@ -82,6 +82,7 @@ export function PosMenu() {
           name: String(row.variant_name ?? ''),
           productName: String(row.product_name ?? ''),
           priceMinor: String(row.price_minor ?? '0'),
+          kitchenPrintEnabled: Boolean(row.kitchenPrintEnabled),
           available: typeof row.available === 'boolean' ? row.available : null,
           modifierGroups: Array.isArray(row.modifierGroups) ? row.modifierGroups : [],
         }));

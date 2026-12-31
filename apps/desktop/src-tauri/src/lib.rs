@@ -214,6 +214,14 @@ pub fn run() {
             ),
             kind: tauri_plugin_sql::MigrationKind::Up,
         },
+        tauri_plugin_sql::Migration {
+            version: 30,
+            description: "add product kitchen print flag (default off) and discount presets",
+            sql: include_str!(
+                "../../../../database/sqlite/migrations/030_kitchen_print_and_discount_presets.sql"
+            ),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
     ];
     tauri::Builder::default()
         .plugin(

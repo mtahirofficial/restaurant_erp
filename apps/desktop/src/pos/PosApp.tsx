@@ -165,6 +165,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
   const [inventoryOpen, setInventoryOpen] = React.useState(false);
   const [printingOpen, setPrintingOpen] = React.useState(false);
   const [managementPage, setManagementPage] = React.useState<ManagementPageName | null>(null);
+  const [dashboardOpen, setDashboardOpen] = React.useState(false);
   const [ordersRefreshKey, setOrdersRefreshKey] = React.useState(0);
   const dataSourceRef = React.useRef<'cloud' | 'offline' | null>(null);
   dataSourceRef.current = data?.dataSource ?? null;
@@ -1242,6 +1243,207 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     }
   }
 
+  async function printKitchenOrder() {
+    if (!grant.permissions.includes('printing.kitchen')) {
+      return setError('Kitchen printing is not authorized for this user.');
+    }
+    if (!data) return;
+    const variantById = new Map(data.products.map((product) => [product.id, product]));
+    const eligibleLines = lines.filter(
+      (line) => variantById.get(line.variantId)?.kitchenPrintEnabled === true,
+    );
+    if (!eligibleLines.length) {
+      setNotice('No items in this order have Kitchen Print enabled.');
+      return;
+    }
+    const printedIds = new Set(data.kitchenPrintJobs.map((job) => job.order_item_id));
+    const unprintedLines = eligibleLines.filter((line) => !printedIds.has(line.id));
+    const targetLines = unprintedLines.length > 0 ? unprintedLines : eligibleLines;
+    const isReprint = unprintedLines.length === 0;
+    let reason = '';
+    if (isReprint) {
+      if (!grant.permissions.includes('printing.kitchen.reprint')) {
+        return setError('Missing printing.kitchen.reprint permission to reprint kitchen items.');
+      }
+      if (
+        !window.confirm('All kitchen items in this order were already sent. Reprint them together?')
+      )
+        return;
+      reason = window.prompt('Reason for reprinting kitchen ticket?')?.trim() ?? '';
+      if (!reason) return setError('A reprint reason is required.');
+    }
+    let printWindow: PrintTarget | null = null;
+    let windowError: Error | null = null;
+    try {
+      printWindow = openPrintWindow();
+    } catch (cause) {
+      windowError = cause instanceof Error ? cause : new Error('Print window could not be opened.');
+    }
+    setBusy(true);
+    setError('');
+    try {
+      let saved: { orderId: string };
+      try {
+        saved =
+          draftId && savedAt !== null
+            ? { orderId: draftId }
+            : await saveDraft(true, { purpose: 'kitchen_print' });
+      } catch (cause) {
+        if (cause instanceof Error && cause.message === OFFLINE_DELIVERY_KITCHEN_UNSAVED) {
+          const snapshots: Array<Awaited<ReturnType<typeof buildDraftKitchenTicketSnapshot>>> = [];
+          for (const line of targetLines) {
+            snapshots.push(
+              await buildDraftKitchenTicketSnapshot(grant, currentDraftInput(), line.id),
+            );
+          }
+          const combined = {
+            ...snapshots[0]!,
+            items: snapshots.map((t) => ({
+              productName: t.productName,
+              variantName: t.variantName,
+              quantity: t.quantity,
+              notes: t.notes ?? null,
+              modifiers: t.modifiers,
+            })),
+          };
+          if (!printWindow) throw windowError ?? new Error('Print window could not be opened.');
+          await submitPrintDocument(
+            printWindow,
+            buildKitchenTicketHtml(combined),
+            `Kitchen-${combined.orderNumber}`,
+            combined.paperWidthMm,
+          );
+          setNotice(
+            `${snapshots.length} kitchen item(s) opened together in the Windows print dialog without requiring a customer address.`,
+          );
+          return;
+        }
+        throw cause;
+      }
+      if (data.dataSource === 'cloud') {
+        if (!accessToken) throw new Error('Sign in online again to print kitchen items.');
+        const snapshots = [];
+        for (const line of targetLines) {
+          snapshots.push(await loadCloudKitchenTicketSnapshot(accessToken, saved.orderId, line.id));
+        }
+        const combined = {
+          ...snapshots[0]!,
+          items: snapshots.map((t) => ({
+            productName: t.productName,
+            variantName: t.variantName,
+            quantity: t.quantity,
+            notes: t.notes ?? null,
+            modifiers: t.modifiers,
+          })),
+        };
+        if (!printWindow) throw windowError ?? new Error('Print window could not be opened.');
+        await submitPrintDocument(
+          printWindow,
+          buildKitchenTicketHtml(combined),
+          `Kitchen-${combined.orderNumber}`,
+          combined.paperWidthMm,
+        );
+        setNotice(
+          `${snapshots.length} kitchen item(s) submitted together to the system print dialog.`,
+        );
+        await refresh();
+        return;
+      }
+      const jobs: Array<Awaited<ReturnType<typeof createKitchenPrintJob>>> = [];
+      let directSnapshots: Awaited<ReturnType<typeof loadKitchenTicketSnapshot>>[] | null = null;
+      for (const line of targetLines) {
+        try {
+          jobs.push(
+            await createKitchenPrintJob(grant, saved.orderId, line.id, reason || undefined),
+          );
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : '';
+          if (message.startsWith('Configure an active kitchen printer')) {
+            directSnapshots = [];
+            break;
+          }
+          if (cause instanceof Error && cause.message === 'KITCHEN_REPRINT_CONFIRM_REQUIRED') {
+            if (!reason) {
+              if (!window.confirm('Some items were already sent. Reprint them together?'))
+                throw new Error('Reprint cancelled.');
+              reason = window.prompt('Reason for reprinting kitchen ticket?')?.trim() ?? '';
+              if (!reason) throw new Error('A reprint reason is required.');
+            }
+            jobs.push(await createKitchenPrintJob(grant, saved.orderId, line.id, reason));
+          } else {
+            throw cause;
+          }
+        }
+      }
+      if (directSnapshots !== null) {
+        for (const line of targetLines) {
+          directSnapshots.push(await loadKitchenTicketSnapshot(grant, saved.orderId, line.id));
+        }
+        const combined = {
+          ...directSnapshots[0]!,
+          items: directSnapshots.map((t) => ({
+            productName: t.productName,
+            variantName: t.variantName,
+            quantity: t.quantity,
+            notes: t.notes ?? null,
+            modifiers: t.modifiers,
+          })),
+        };
+        if (!printWindow) throw windowError ?? new Error('Print window could not be opened.');
+        await submitPrintDocument(
+          printWindow,
+          buildKitchenTicketHtml(combined),
+          `Kitchen-${combined.orderNumber}`,
+          combined.paperWidthMm,
+        );
+        setNotice(
+          `${directSnapshots.length} kitchen item(s) opened together in the Windows print dialog.`,
+        );
+        await refresh();
+        return;
+      }
+      const combined = {
+        ...jobs[0]!.ticket,
+        items: jobs.map((job) => ({
+          productName: job.ticket.productName,
+          variantName: job.ticket.variantName,
+          quantity: job.ticket.quantity,
+          notes: job.ticket.notes ?? null,
+          modifiers: job.ticket.modifiers,
+        })),
+      };
+      try {
+        if (!printWindow) throw windowError ?? new Error('Print window could not be opened.');
+        await submitPrintDocument(
+          printWindow,
+          buildKitchenTicketHtml(combined),
+          `Kitchen-${combined.orderNumber}`,
+          combined.paperWidthMm,
+        );
+        for (const job of jobs) {
+          await recordKitchenPrintAttempt(grant, job.jobId, { status: 'submitted' });
+        }
+        setNotice(`${jobs.length} kitchen item(s) submitted together to the system print dialog.`);
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : 'Native print submission failed.';
+        for (const job of jobs) {
+          await recordKitchenPrintAttempt(grant, job.jobId, {
+            status: 'failed',
+            error: message,
+            errorCode: 'os_submission_failed',
+          }).catch(() => undefined);
+        }
+        throw cause;
+      }
+      await refresh();
+    } catch (cause) {
+      printWindow?.close();
+      setError(cause instanceof Error ? cause.message : 'Kitchen printing failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function printInvoice(
     invoiceId: string,
     cloudSnapshot?: CustomerInvoiceSnapshot,
@@ -1644,17 +1846,78 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     );
 
   const navigate = (page: ManagementPageName | 'inventory' | 'printing' | null) => {
+    setDashboardOpen(page !== null);
     setInventoryOpen(page === 'inventory');
     setPrintingOpen(page === 'printing');
     setManagementPage(page === 'inventory' || page === 'printing' ? null : page);
   };
+  const dashboardItems: Array<{
+    id: ManagementPageName | 'inventory' | 'printing';
+    label: string;
+    icon: Parameters<typeof NavigationIcon>[0]['name'];
+    visible: boolean;
+  }> = [
+    { id: 'orders', label: 'Orders', icon: 'orders', visible: true },
+    {
+      id: 'inventory',
+      label: 'Inventory',
+      icon: 'inventory',
+      visible: grant.permissions.includes('inventory.view'),
+    },
+    {
+      id: 'reports',
+      label: 'Reports',
+      icon: 'reports',
+      visible:
+        grant.permissions.includes('reports.view') &&
+        grant.permissions.includes('inventory.cost.view'),
+    },
+    {
+      id: 'expenses',
+      label: 'Expenses',
+      icon: 'expenses',
+      visible: grant.permissions.includes('expenses.view'),
+    },
+    {
+      id: 'branches',
+      label: 'Branches',
+      icon: 'branch',
+      visible: grant.permissions.includes('branches.assign'),
+    },
+    {
+      id: 'users',
+      label: 'Users',
+      icon: 'users',
+      visible: grant.permissions.includes('users.view'),
+    },
+    {
+      id: 'recipes',
+      label: 'Recipes',
+      icon: 'recipes',
+      visible: grant.permissions.includes('recipes.view'),
+    },
+    {
+      id: 'printing',
+      label: 'Printing',
+      icon: 'printer',
+      visible:
+        grant.permissions.includes('printing.settings') ||
+        grant.permissions.includes('printing.history.view'),
+    },
+  ];
+  const visibleDashboardItems = dashboardItems.filter((item) => item.visible);
+  const activeDashboardId: ManagementPageName | 'inventory' | 'printing' | null = inventoryOpen
+    ? 'inventory'
+    : printingOpen
+      ? 'printing'
+      : managementPage;
   const header = (
     <header className="topbar">
       <button
         className="brand-lockup brand-home"
         title="POS home"
         aria-label="POS home"
-        aria-current={!inventoryOpen && !printingOpen && !managementPage ? 'page' : undefined}
+        aria-current={!dashboardOpen ? 'page' : undefined}
         onClick={() => navigate(null)}
       >
         <div className="restaurant-logo" aria-hidden="true">
@@ -1670,151 +1933,79 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
       </div>
       <div className="topbar-spacer" />
       <button
-        className="header-icon-button"
-        title="POS"
-        aria-label="POS"
-        aria-current={!inventoryOpen && !printingOpen && !managementPage ? 'page' : undefined}
-        onClick={() => navigate(null)}
+        type="button"
+        className="header-dashboard-button"
+        aria-current={dashboardOpen ? 'page' : undefined}
+        onClick={() =>
+          dashboardOpen ? navigate(null) : navigate(visibleDashboardItems[0]?.id ?? 'orders')
+        }
       >
-        <NavigationIcon name="pos" />
+        <NavigationIcon name={dashboardOpen ? 'pos' : 'orders'} />
+        <span>{dashboardOpen ? 'POS' : 'Dashboard'}</span>
       </button>
-      <button
-        className="header-icon-button"
-        title="Orders"
-        aria-label="Orders"
-        aria-current={managementPage === 'orders' ? 'page' : undefined}
-        onClick={() => navigate('orders')}
-      >
-        <NavigationIcon name="orders" />
-      </button>
-      {grant.permissions.includes('inventory.view') && (
-        <button
-          className="header-icon-button"
-          title="Inventory"
-          aria-label="Inventory"
-          aria-current={inventoryOpen ? 'page' : undefined}
-          onClick={() => navigate('inventory')}
-        >
-          <NavigationIcon name="inventory" />
-        </button>
-      )}
-      {grant.permissions.includes('reports.view') &&
-        grant.permissions.includes('inventory.cost.view') && (
-          <button
-            className="header-icon-button"
-            title="Reports"
-            aria-label="Reports"
-            aria-current={managementPage === 'reports' ? 'page' : undefined}
-            onClick={() => navigate('reports')}
-          >
-            <NavigationIcon name="reports" />
-          </button>
-        )}
-      {grant.permissions.includes('expenses.view') && (
-        <button
-          className="header-icon-button"
-          title="Expenses"
-          aria-label="Expenses"
-          aria-current={managementPage === 'expenses' ? 'page' : undefined}
-          onClick={() => navigate('expenses')}
-        >
-          <NavigationIcon name="expenses" />
-        </button>
-      )}
-      {grant.permissions.includes('branches.assign') && (
-        <button
-          className="header-icon-button"
-          title="Branches"
-          aria-label="Branches"
-          aria-current={managementPage === 'branches' ? 'page' : undefined}
-          onClick={() => navigate('branches')}
-        >
-          <NavigationIcon name="branch" />
-        </button>
-      )}
-      {grant.permissions.includes('users.view') && (
-        <button
-          className="header-icon-button"
-          title="Users"
-          aria-label="Users"
-          aria-current={managementPage === 'users' ? 'page' : undefined}
-          onClick={() => navigate('users')}
-        >
-          <NavigationIcon name="users" />
-        </button>
-      )}
-      {grant.permissions.includes('recipes.view') && (
-        <button
-          className="header-icon-button"
-          title="Recipes"
-          aria-label="Recipes"
-          aria-current={managementPage === 'recipes' ? 'page' : undefined}
-          onClick={() => navigate('recipes')}
-        >
-          <NavigationIcon name="recipes" />
-        </button>
-      )}
-      {(grant.permissions.includes('printing.settings') ||
-        grant.permissions.includes('printing.history.view')) && (
-        <button
-          className="header-icon-button"
-          title="Printing"
-          aria-label="Printing"
-          aria-current={printingOpen ? 'page' : undefined}
-          onClick={() => navigate('printing')}
-        >
-          <NavigationIcon name="printer" />
-        </button>
-      )}
       <div className="sync-control">
-        <button
-          type="button"
-          className="sync-status-pill"
-          aria-expanded={syncPanelOpen}
-          aria-live="polite"
-          title={syncState.lastError || syncState.message || 'Synchronization status'}
-          onClick={() => setSyncPanelOpen((open) => !open)}
-        >
-          <span
-            className={
-              syncState.offline
-                ? 'status-dot offline'
-                : syncState.failed > 0
-                  ? 'status-dot warn'
-                  : 'status-dot online'
-            }
-          />
-          <span>
-            {syncState.busy
-              ? 'Syncing…'
-              : syncState.offline
-                ? 'Offline'
-                : syncState.lastSuccessAt
-                  ? `Synced ${new Date(syncState.lastSuccessAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                  : 'Ready'}
-          </span>
-          {(syncState.pending > 0 || syncState.pendingMaterialization > 0) && (
-            <small className="sync-badge">
-              ↑{syncState.pending + syncState.pendingMaterialization}
-            </small>
-          )}
-          {syncState.pendingDownload > 0 && (
-            <small className="sync-badge">↓{syncState.pendingDownload}</small>
-          )}
-          {syncState.failed > 0 && (
-            <small className="sync-badge sync-badge-error">!{syncState.failed}</small>
-          )}
-        </button>
-        <button
-          type="button"
-          className="sync-refresh-button"
-          disabled={syncState.busy}
-          aria-label="Refresh Now"
-          onClick={() => void runSync({ manual: true })}
-        >
-          <Icon name="refresh" />
-          <span>{syncState.busy ? 'Syncing…' : 'Refresh Now'}</span>
-        </button>
+        <div className="sync-pill-shell">
+          <button
+            type="button"
+            className="sync-status-pill"
+            aria-expanded={syncPanelOpen}
+            aria-live="polite"
+            title={syncState.lastError || syncState.message || 'Synchronization status'}
+            onClick={() => setSyncPanelOpen((open) => !open)}
+          >
+            <span
+              className={
+                syncState.offline
+                  ? 'status-dot offline'
+                  : syncState.failed > 0
+                    ? 'status-dot warn'
+                    : 'status-dot online'
+              }
+            />
+            <span className="sync-status-label">
+              {syncState.busy
+                ? 'Syncing…'
+                : syncState.offline
+                  ? 'Offline'
+                  : syncState.lastSuccessAt
+                    ? `Synced ${new Date(syncState.lastSuccessAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                    : 'Ready'}
+            </span>
+            {(syncState.pending > 0 || syncState.pendingMaterialization > 0) && (
+              <small className="sync-badge">
+                ↑{syncState.pending + syncState.pendingMaterialization}
+              </small>
+            )}
+            {syncState.pendingDownload > 0 && (
+              <small className="sync-badge">↓{syncState.pendingDownload}</small>
+            )}
+            {syncState.failed > 0 && (
+              <small className="sync-badge sync-badge-error">!{syncState.failed}</small>
+            )}
+          </button>
+          <button
+            type="button"
+            className="sync-refresh-icon"
+            disabled={syncState.busy}
+            title="Refresh sync"
+            aria-label="Refresh sync"
+            onClick={() => void runSync({ manual: true })}
+          >
+            <svg
+              className={syncState.busy ? 'spin' : undefined}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+              <path d="M21 3v5h-5" />
+            </svg>
+          </button>
+        </div>
         {syncPanelOpen && (
           <div className="sync-popover" role="region" aria-label="Sync details">
             <div className="sync-popover-row">
@@ -1960,7 +2151,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           tables={data.tables}
           refreshKey={ordersRefreshKey}
           onOpen={(order) => {
-            setManagementPage(null);
+            navigate(null);
             if (order.status === 'draft') void reopenDraft(order.id);
             else void openPaidOrder({ ...order, status: order.status });
           }}
@@ -2366,17 +2557,6 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                       </div>
                       <div className="line-price">
                         <strong>{formatMoney(lineTotal)}</strong>
-                        {grant.permissions.includes('printing.kitchen') && (
-                          <button
-                            className="kitchen-print-button"
-                            disabled={busy || !!viewingPaidOrder}
-                            onClick={() => void printKitchenItem(line.id)}
-                            title="Kitchen print"
-                            aria-label={`Kitchen print ${line.productName}`}
-                          >
-                            <Icon name="printer" />
-                          </button>
-                        )}
                         <button
                           className="remove-line"
                           disabled={!!viewingPaidOrder}
@@ -2427,6 +2607,43 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                   ))}
                 </select>
               </label>
+              {canDiscount && (data.discountPresets?.length ?? 0) > 0 && (
+                <label className="tax-picker">
+                  <span>Discount preset</span>
+                  <select
+                    aria-label="Discount preset"
+                    defaultValue=""
+                    disabled={!!viewingPaidOrder || !lines.length}
+                    onChange={(event) => {
+                      const preset = data.discountPresets?.find(
+                        (entry) => entry.id === event.target.value,
+                      );
+                      if (!preset || !totals) return;
+                      let computed =
+                        preset.discountType === 'fixed'
+                          ? BigInt(preset.value)
+                          : (totals.subtotalMinor * BigInt(preset.value) + 5000n) / 10000n;
+                      if (preset.maxDiscountMinor && computed > BigInt(preset.maxDiscountMinor)) {
+                        computed = BigInt(preset.maxDiscountMinor);
+                      }
+                      if (computed > totals.subtotalMinor) computed = totals.subtotalMinor;
+                      setDiscount(decimalInput(computed));
+                      setSavedAt(null);
+                    }}
+                  >
+                    <option value="">Custom / none</option>
+                    {data.discountPresets!.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.name} (
+                        {preset.discountType === 'percent'
+                          ? `${(Number(preset.value) / 100).toFixed(2)}%`
+                          : formatMoney(BigInt(preset.value))}
+                        )
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label className={`discount-control ${canDiscount ? '' : 'disabled'}`}>
                 <span>Discount</span>
                 <span className="currency-input">
@@ -2542,6 +2759,42 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                   </div>
                 ) : (
                   <>
+                    {grant.permissions.includes('printing.kitchen') &&
+                      lines.length > 0 &&
+                      (() => {
+                        const variantById = new Map(data.products.map((p) => [p.id, p]));
+                        const eligible = lines.filter(
+                          (line) => variantById.get(line.variantId)?.kitchenPrintEnabled === true,
+                        );
+                        const printedIds = new Set(
+                          data.kitchenPrintJobs.map((job) => job.order_item_id),
+                        );
+                        const unprintedCount = eligible.filter(
+                          (line) => !printedIds.has(line.id),
+                        ).length;
+                        return (
+                          <button
+                            type="button"
+                            className="button button-secondary button-wide"
+                            disabled={busy || eligible.length === 0}
+                            title={
+                              eligible.length === 0
+                                ? 'No items in this order have Kitchen Print enabled'
+                                : unprintedCount > 0
+                                  ? `Print ${unprintedCount} new kitchen item(s) together`
+                                  : 'Reprint all kitchen items together'
+                            }
+                            onClick={() => void printKitchenOrder()}
+                          >
+                            <Icon name="printer" />{' '}
+                            {eligible.length === 0
+                              ? 'Kitchen print'
+                              : unprintedCount > 0
+                                ? `Kitchen print (${unprintedCount})`
+                                : 'Reprint kitchen'}
+                          </button>
+                        );
+                      })()}
                     <button
                       className="button button-primary checkout-button"
                       disabled={busy || !lines.length || !canFinalize || !totals}
@@ -2972,7 +3225,27 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
   return (
     <div className="pos-app">
       {header}
-      {renderScreen()}
+      {dashboardOpen ? (
+        <div className="desktop-dashboard-layout">
+          <aside className="desktop-dashboard-sidebar" aria-label="Dashboard menu">
+            {visibleDashboardItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className="desktop-sidebar-link"
+                aria-current={activeDashboardId === item.id ? 'page' : undefined}
+                onClick={() => navigate(item.id)}
+              >
+                <NavigationIcon name={item.icon} />
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </aside>
+          <div className="desktop-dashboard-main">{renderScreen()}</div>
+        </div>
+      ) : (
+        renderScreen()
+      )}
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite" aria-atomic="false">
           {toasts.map((toast) => (

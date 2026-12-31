@@ -108,7 +108,7 @@ managementRouter.get('/workspace/:area', async (req, res, next) => {
         await Promise.all([
           pool.query<RowDataPacket[]>(
             `SELECT v.id,v.product_id,v.name variant_name,v.code,CAST(v.price_minor AS CHAR) price_minor,
-           p.name product_name,p.product_type,c.name category_name,c.id category_id
+           p.name product_name,p.product_type,p.kitchen_print_enabled,c.name category_name,c.id category_id
            FROM product_variants v JOIN products p ON p.organization_id=v.organization_id AND p.id=v.product_id
            LEFT JOIN product_categories c ON c.organization_id=p.organization_id AND c.id=p.category_id
            WHERE v.organization_id=? AND v.is_active=1 AND p.is_active=1
@@ -182,6 +182,7 @@ managementRouter.get('/workspace/:area', async (req, res, next) => {
       return res.json({
         rows: rows.map((row) => ({
           ...row,
+          kitchenPrintEnabled: Number(row.kitchen_print_enabled ?? 0) === 1,
           available: requirements
             ? isPosProductAvailable(String(row.product_type), String(row.id), requirements)
             : null,
@@ -823,6 +824,7 @@ managementRouter.post('/products', requirePermission('products.create'), async (
     priceMinor,
     categoryId = null,
     categoryName = '',
+    kitchenPrintEnabled = false,
   } = req.body ?? {};
   if (
     !validName(name) ||
@@ -830,6 +832,7 @@ managementRouter.post('/products', requirePermission('products.create'), async (
     !validName(variantName) ||
     typeof priceMinor !== 'string' ||
     !/^\d{1,14}$/.test(priceMinor) ||
+    typeof kitchenPrintEnabled !== 'boolean' ||
     (categoryId !== null && typeof categoryId !== 'string') ||
     (categoryName !== '' && !validName(categoryName)) ||
     (categoryId && categoryName)
@@ -902,8 +905,17 @@ managementRouter.post('/products', requirePermission('products.create'), async (
     const productCode = code.trim().toUpperCase();
     const variantCode = `${productCode}-REG`;
     await connection.query(
-      "INSERT INTO products(id,organization_id,category_id,code,name,product_type,is_active,created_at,updated_at) VALUES(?,?,?,?,?,'prepared',1,?,?)",
-      [id, auth.org, selectedCategory, productCode, name.trim(), at, at],
+      "INSERT INTO products(id,organization_id,category_id,code,name,product_type,is_active,kitchen_print_enabled,created_at,updated_at) VALUES(?,?,?,?,?,'prepared',1,?,?,?)",
+      [
+        id,
+        auth.org,
+        selectedCategory,
+        productCode,
+        name.trim(),
+        kitchenPrintEnabled ? 1 : 0,
+        at,
+        at,
+      ],
     );
     await connection.query(
       'INSERT INTO product_variants(id,organization_id,product_id,code,name,price_minor,is_active,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)',

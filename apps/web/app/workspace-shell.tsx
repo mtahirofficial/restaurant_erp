@@ -48,6 +48,8 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   const path = usePathname();
   const router = useRouter();
   const workspace = path === '/dashboard' || path === '/reports' || path.startsWith('/areas/');
+  const isPosPage = path === '/areas/pos';
+  const isDashboardArea = workspace && !isPosPage;
   const [profile, setProfile] = useState<Profile | null>(null);
   const [restaurantName, setRestaurantName] = useState('');
   const [clock, setClock] = useState<Date | null>(null);
@@ -345,9 +347,7 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   }
 
   if (!workspace) return <>{children}</>;
-  const links = profile
-    ? visibleDestinations(profile.permissions).filter((link) => link.header)
-    : [];
+  const links = profile ? visibleDestinations(profile.permissions) : [];
   const branch =
     profile?.branches.length === 1
       ? profile.branches[0]?.name
@@ -358,7 +358,11 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
   return (
     <div className="web-workspace">
       <header className="web-topbar">
-        <Link className="web-brand" href="/dashboard" title="Workspace home">
+        <Link
+          className="web-brand"
+          href={profile?.permissions.includes('pos.access') ? '/areas/pos' : '/dashboard'}
+          title="Workspace home"
+        >
           <span className="web-brand-logo">
             <NavigationIcon name="logo" />
           </span>
@@ -368,80 +372,100 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
         </Link>
         {profile && <span className="web-branch">{branch}</span>}
         <div className="web-spacer" />
-        <nav className="web-nav" aria-label="Workspace navigation">
-          {links.map((link) => (
-            <Link
-              key={link.href}
-              href={link.href}
-              className="web-icon-button"
-              title={link.label}
-              aria-label={link.label}
-              aria-current={path === link.href ? 'page' : undefined}
-            >
-              <NavigationIcon name={link.icon} />
-            </Link>
-          ))}
-        </nav>
+        <Link
+          href={
+            isDashboardArea && profile?.permissions.includes('pos.access')
+              ? '/areas/pos'
+              : '/dashboard'
+          }
+          className="web-dashboard-button"
+          aria-current={isDashboardArea ? 'page' : undefined}
+        >
+          <NavigationIcon
+            name={
+              isDashboardArea && profile?.permissions.includes('pos.access') ? 'pos' : 'settings'
+            }
+          />
+          <span>
+            {isDashboardArea && profile?.permissions.includes('pos.access') ? 'POS' : 'Dashboard'}
+          </span>
+        </Link>
         <div className="web-sync-control">
-          <button
-            type="button"
-            className="web-sync-pill"
-            aria-expanded={syncOpen}
-            aria-live="polite"
-            title={sync.error || 'Cloud synchronization status'}
-            onClick={() => {
-              const next = !syncOpen;
-              setSyncOpen(next);
-              if (next && sync.online) {
-                void workspaceRequest('sync/web/status')
-                  .then((status) => {
-                    setSync((current) => ({
-                      ...current,
-                      pendingMaterialization: Number(status.pendingMaterializationCount ?? 0),
-                      conflictCount: Number(status.conflictCount ?? 0),
-                      failedEventCount: Number(status.failedEventCount ?? 0),
-                    }));
-                    setSyncErrors(Array.isArray(status.recentErrors) ? status.recentErrors : []);
-                  })
-                  .catch(() => undefined);
-              }
-            }}
-          >
-            <span
-              className={
-                !sync.online
-                  ? 'web-sync-dot offline'
-                  : sync.error || sync.failedEventCount > 0 || sync.conflictCount > 0
-                    ? 'web-sync-dot warn'
-                    : 'web-sync-dot online'
-              }
-            />
-            <span>
-              {sync.syncing
-                ? 'Syncing…'
-                : !sync.online
-                  ? 'Offline'
-                  : sync.lastSyncAt
-                    ? `Synced ${new Date(sync.lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                    : 'Ready'}
-            </span>
-            {sync.pendingChanges > 0 && (
-              <small className="web-sync-badge">↓{sync.pendingChanges}</small>
-            )}
-            {sync.failedEventCount + sync.conflictCount > 0 && (
-              <small className="web-sync-badge error">
-                !{sync.failedEventCount + sync.conflictCount}
-              </small>
-            )}
-          </button>
-          <button
-            type="button"
-            className="web-refresh-button"
-            disabled={sync.syncing}
-            onClick={() => void runWebSync({ manual: true })}
-          >
-            {sync.syncing ? 'Syncing…' : 'Refresh Now'}
-          </button>
+          <div className="web-sync-pill-shell">
+            <button
+              type="button"
+              className="web-sync-pill"
+              aria-expanded={syncOpen}
+              aria-live="polite"
+              title={sync.error || 'Cloud synchronization status'}
+              onClick={() => {
+                const next = !syncOpen;
+                setSyncOpen(next);
+                if (next && sync.online) {
+                  void workspaceRequest('sync/web/status')
+                    .then((status) => {
+                      setSync((current) => ({
+                        ...current,
+                        pendingMaterialization: Number(status.pendingMaterializationCount ?? 0),
+                        conflictCount: Number(status.conflictCount ?? 0),
+                        failedEventCount: Number(status.failedEventCount ?? 0),
+                      }));
+                      setSyncErrors(Array.isArray(status.recentErrors) ? status.recentErrors : []);
+                    })
+                    .catch(() => undefined);
+                }
+              }}
+            >
+              <span
+                className={
+                  !sync.online
+                    ? 'web-sync-dot offline'
+                    : sync.error || sync.failedEventCount > 0 || sync.conflictCount > 0
+                      ? 'web-sync-dot warn'
+                      : 'web-sync-dot online'
+                }
+              />
+              <span className="web-sync-label">
+                {sync.syncing
+                  ? 'Syncing…'
+                  : !sync.online
+                    ? 'Offline'
+                    : sync.lastSyncAt
+                      ? `Synced ${new Date(sync.lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                      : 'Ready'}
+              </span>
+              {sync.pendingChanges > 0 && (
+                <small className="web-sync-badge">↓{sync.pendingChanges}</small>
+              )}
+              {sync.failedEventCount + sync.conflictCount > 0 && (
+                <small className="web-sync-badge error">
+                  !{sync.failedEventCount + sync.conflictCount}
+                </small>
+              )}
+            </button>
+            <button
+              type="button"
+              className="web-sync-refresh-icon"
+              disabled={sync.syncing}
+              title="Refresh sync"
+              aria-label="Refresh sync"
+              onClick={() => void runWebSync({ manual: true })}
+            >
+              <svg
+                className={sync.syncing ? 'spin' : undefined}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+            </button>
+          </div>
           {syncOpen && (
             <div className="web-sync-popover" role="region" aria-label="Cloud sync details">
               <div className="web-sync-popover-row">
@@ -536,7 +560,36 @@ export function WorkspaceShell({ children }: { children: ReactNode }) {
           {error}
         </p>
       )}
-      <div className="web-content">{children}</div>
+      {isDashboardArea ? (
+        <div className="web-dashboard-layout">
+          <aside className="web-dashboard-sidebar" aria-label="Dashboard menu">
+            <Link
+              href="/dashboard"
+              className="web-sidebar-link"
+              aria-current={path === '/dashboard' ? 'page' : undefined}
+            >
+              <NavigationIcon name="logo" />
+              <span>Overview</span>
+            </Link>
+            {links
+              .filter((link) => link.href !== '/areas/pos')
+              .map((link) => (
+                <Link
+                  key={link.href}
+                  href={link.href}
+                  className="web-sidebar-link"
+                  aria-current={path === link.href ? 'page' : undefined}
+                >
+                  <NavigationIcon name={link.icon} />
+                  <span>{link.label}</span>
+                </Link>
+              ))}
+          </aside>
+          <div className="web-dashboard-main">{children}</div>
+        </div>
+      ) : (
+        <div className="web-content">{children}</div>
+      )}
       {toasts.length > 0 && (
         <div className="web-toast-stack" aria-live="polite" aria-atomic="false">
           {toasts.map((toast) => (

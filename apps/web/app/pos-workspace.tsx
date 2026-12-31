@@ -35,6 +35,7 @@ type Product = {
   name: string;
   productName: string;
   priceMinor: string;
+  kitchenPrintEnabled?: boolean;
   available: boolean | null;
   modifierGroups?: ModifierGroupCatalog[];
 };
@@ -1075,7 +1076,7 @@ export function PosWorkspace({
       setBusy(false);
     }
   }
-  async function kitchenPrint(line: Line) {
+  async function kitchenPrintOrder() {
     if (!canPrint || !kitchenSignature) {
       setError(
         !canPrint
@@ -1086,22 +1087,31 @@ export function PosWorkspace({
       );
       return;
     }
-    const priorJob = printJobs.find((job) => job.order_item_id === line.id);
-    const previous =
-      printed[line.id] ?? priorJob?.status ?? (printedItemIds.includes(line.id) ? 'submitted' : '');
+    const eligibleLines = lines.filter((line) => line.product.kitchenPrintEnabled === true);
+    if (!eligibleLines.length) {
+      setNotice('No items in this order have Kitchen Print enabled.');
+      return;
+    }
+    const hasPriorPrint = (line: Line) =>
+      Boolean(
+        printed[line.id] ??
+        printJobs.find((job) => job.order_item_id === line.id)?.status ??
+        (printedItemIds.includes(line.id) ? 'submitted' : ''),
+      );
+    const unprintedLines = eligibleLines.filter((line) => !hasPriorPrint(line));
+    const targetLines = unprintedLines.length > 0 ? unprintedLines : eligibleLines;
+    const isReprint = unprintedLines.length === 0;
     let reprintReason = '';
-    if (previous) {
+    if (isReprint) {
       if (!catalog.permissions.includes('printing.kitchen.reprint')) {
-        setError('Missing printing.kitchen.reprint permission to reprint this kitchen item.');
+        setError('Missing printing.kitchen.reprint permission to reprint kitchen items.');
         return;
       }
       if (
-        !window.confirm(
-          'This item was already sent to the kitchen. A duplicate may be prepared. Print it again?',
-        )
+        !window.confirm('All kitchen items in this order were already sent. Reprint them together?')
       )
         return;
-      reprintReason = window.prompt('Reason for reprinting this kitchen item?')?.trim() ?? '';
+      reprintReason = window.prompt('Reason for reprinting kitchen ticket?')?.trim() ?? '';
       if (!reprintReason) {
         setError('A reprint reason is required.');
         return;
@@ -1110,81 +1120,101 @@ export function PosWorkspace({
     setBusy(true);
     setError('');
     setNotice('');
-    let createdJobId: string | null = null;
+    const created: Array<{ lineId: string; jobId: string | null; ticket: KitchenTicketSnapshot }> =
+      [];
     try {
       const saved = await persist(
         kitchenSignature,
         validDetails ? undefined : { purpose: 'kitchen_print' },
       );
-      const result = await workspaceRequest(
-        'pos/web/orders/' +
-          encodeURIComponent(saved.orderId) +
-          '/items/' +
-          encodeURIComponent(line.id) +
-          '/kitchen-print',
-        'POST',
-        {
-          branchId: catalog.branchId,
-          idempotencyKey: newId(),
-          paperWidthMm: printWidths.kitchen,
-          ...(reprintReason ? { reprintReason } : {}),
-        },
-      );
-      createdJobId = typeof result.jobId === 'string' && result.jobId ? result.jobId : null;
-      const ticket = {
-        ...(result.ticket as KitchenTicketSnapshot),
-        paperWidthMm: printWidths.kitchen,
+      for (const line of targetLines) {
+        const result = await workspaceRequest(
+          'pos/web/orders/' +
+            encodeURIComponent(saved.orderId) +
+            '/items/' +
+            encodeURIComponent(line.id) +
+            '/kitchen-print',
+          'POST',
+          {
+            branchId: catalog.branchId,
+            idempotencyKey: newId(),
+            paperWidthMm: printWidths.kitchen,
+            ...(reprintReason ? { reprintReason } : {}),
+          },
+        );
+        const createdJobId = typeof result.jobId === 'string' && result.jobId ? result.jobId : null;
+        created.push({
+          lineId: line.id,
+          jobId: createdJobId,
+          ticket: {
+            ...(result.ticket as KitchenTicketSnapshot),
+            paperWidthMm: printWidths.kitchen,
+          },
+        });
+      }
+      const firstTicket = created[0]!.ticket;
+      const combinedTicket: KitchenTicketSnapshot = {
+        ...firstTicket,
+        items: created.map((entry) => ({
+          productName: entry.ticket.productName,
+          variantName: entry.ticket.variantName,
+          quantity: entry.ticket.quantity,
+          notes: entry.ticket.notes ?? null,
+          modifiers: entry.ticket.modifiers,
+        })),
       };
       try {
-        printHtml(buildKitchenTicketHtml(ticket), 'Kitchen ' + (saved.orderNumber || orderNumber));
+        printHtml(
+          buildKitchenTicketHtml(combinedTicket),
+          'Kitchen ' + (saved.orderNumber || orderNumber),
+        );
       } catch (printCause) {
         const printError = message(printCause, 'Browser printing is unavailable.');
-        if (createdJobId) {
-          await workspaceRequest(
-            'pos/web/kitchen-print/' + encodeURIComponent(createdJobId) + '/attempts',
-            'POST',
-            { branchId: catalog.branchId, status: 'failed', error: printError },
-          ).catch(() => undefined);
-          setPrintJobs((old) => [
-            {
-              id: createdJobId!,
-              order_item_id: line.id,
-              status: 'failed',
-              error_details: printError,
-              reprint_reason: reprintReason || null,
-            },
-            ...old.filter((entry) => entry.order_item_id !== line.id),
-          ]);
-        }
-        setPrinted((old) => ({ ...old, [line.id]: 'failed' }));
-        if (createdJobId) {
-          setPrintedItemIds((old) => (old.includes(line.id) ? old : [...old, line.id]));
+        for (const entry of created) {
+          if (entry.jobId) {
+            await workspaceRequest(
+              'pos/web/kitchen-print/' + encodeURIComponent(entry.jobId) + '/attempts',
+              'POST',
+              { branchId: catalog.branchId, status: 'failed', error: printError },
+            ).catch(() => undefined);
+            setPrintJobs((old) => [
+              {
+                id: entry.jobId!,
+                order_item_id: entry.lineId,
+                status: 'failed',
+                error_details: printError,
+                reprint_reason: reprintReason || null,
+              },
+              ...old.filter((item) => item.order_item_id !== entry.lineId),
+            ]);
+            setPrintedItemIds((old) => (old.includes(entry.lineId) ? old : [...old, entry.lineId]));
+          }
+          setPrinted((old) => ({ ...old, [entry.lineId]: 'failed' }));
         }
         throw new Error('Browser print failed: ' + printError);
       }
-      if (createdJobId) {
-        await workspaceRequest(
-          'pos/web/kitchen-print/' + encodeURIComponent(createdJobId) + '/attempts',
-          'POST',
-          { branchId: catalog.branchId, status: 'submitted' },
-        );
-        setPrintJobs((old) => [
-          {
-            id: createdJobId!,
-            order_item_id: line.id,
-            status: 'submitted',
-            reprint_reason: reprintReason || null,
-          },
-          ...old.filter((entry) => entry.order_item_id !== line.id),
-        ]);
-        setPrintedItemIds((old) => (old.includes(line.id) ? old : [...old, line.id]));
+      for (const entry of created) {
+        if (entry.jobId) {
+          await workspaceRequest(
+            'pos/web/kitchen-print/' + encodeURIComponent(entry.jobId) + '/attempts',
+            'POST',
+            { branchId: catalog.branchId, status: 'submitted' },
+          );
+          setPrintJobs((old) => [
+            {
+              id: entry.jobId!,
+              order_item_id: entry.lineId,
+              status: 'submitted',
+              reprint_reason: reprintReason || null,
+            },
+            ...old.filter((item) => item.order_item_id !== entry.lineId),
+          ]);
+          setPrintedItemIds((old) => (old.includes(entry.lineId) ? old : [...old, entry.lineId]));
+        }
+        setPrinted((old) => ({ ...old, [entry.lineId]: 'submitted' }));
       }
-      setPrinted((old) => ({ ...old, [line.id]: 'submitted' }));
       setNotice(
-        result.warning
-          ? 'Kitchen ticket submitted to the browser print dialog. Paper output is unconfirmed. ' +
-              String(result.warning)
-          : 'Kitchen ticket submitted to the browser print dialog. Paper output is unconfirmed.',
+        `${created.length} kitchen item${created.length === 1 ? '' : 's'} submitted together to the browser print dialog.`,
       );
     } catch (cause) {
       setError(message(cause, 'Kitchen printing failed.'));
@@ -1908,24 +1938,6 @@ export function PosWorkspace({
                       <div>
                         <button
                           type="button"
-                          className="web-small-icon"
-                          title={
-                            !canPrint
-                              ? 'Kitchen printing requires branch access and printing.kitchen permission'
-                              : !validKitchenOrderDetails
-                                ? 'Select a dining table before printing'
-                                : previous
-                                  ? 'Reprint kitchen ticket'
-                                  : 'Kitchen print'
-                          }
-                          aria-label={'Kitchen print ' + line.product.productName}
-                          disabled={busy || viewOnly || !canPrint || !validKitchenOrderDetails}
-                          onClick={() => void kitchenPrint(line)}
-                        >
-                          <PosIcon name="printer" />
-                        </button>
-                        <button
-                          type="button"
                           className="web-small-icon remove"
                           title={isLinePrinted ? 'Printed items cannot be removed' : 'Remove item'}
                           aria-label={
@@ -2227,6 +2239,44 @@ export function PosWorkspace({
                   Print invoice
                 </button>
               )}
+            {!viewOnly &&
+              canPrint &&
+              lines.length > 0 &&
+              (() => {
+                const eligible = lines.filter((line) => line.product.kitchenPrintEnabled === true);
+                const unprintedCount = eligible.filter(
+                  (line) =>
+                    !(
+                      printed[line.id] ??
+                      printJobs.find((job) => job.order_item_id === line.id)?.status ??
+                      (printedItemIds.includes(line.id) ? 'submitted' : '')
+                    ),
+                ).length;
+                return (
+                  <button
+                    type="button"
+                    className="web-pos-new"
+                    disabled={busy || saving || !validKitchenOrderDetails || eligible.length === 0}
+                    title={
+                      !validKitchenOrderDetails
+                        ? 'Select a dining table before printing'
+                        : eligible.length === 0
+                          ? 'No items in this order have Kitchen Print enabled'
+                          : unprintedCount > 0
+                            ? `Print ${unprintedCount} new kitchen item(s) together`
+                            : 'Reprint all kitchen items together'
+                    }
+                    onClick={() => void kitchenPrintOrder()}
+                  >
+                    <PosIcon name="printer" />{' '}
+                    {eligible.length === 0
+                      ? 'Kitchen print'
+                      : unprintedCount > 0
+                        ? `Kitchen print (${unprintedCount})`
+                        : 'Reprint kitchen'}
+                  </button>
+                );
+              })()}
             {(!viewOnly || payableDraft) && (
               <button
                 type="button"

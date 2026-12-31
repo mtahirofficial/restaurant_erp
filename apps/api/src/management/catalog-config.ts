@@ -1294,7 +1294,7 @@ catalogConfigRouter.get(
       const org = req.auth!.org;
       const [[products], [variants]] = await Promise.all([
         pool.query<RowDataPacket[]>(
-          `SELECT p.id,p.code,p.name,p.category_id,c.name category_name,p.is_active
+          `SELECT p.id,p.code,p.name,p.category_id,c.name category_name,p.is_active,p.kitchen_print_enabled
            FROM products p LEFT JOIN product_categories c ON c.organization_id=p.organization_id AND c.id=p.category_id
            WHERE p.organization_id=? ORDER BY p.name`,
           [org],
@@ -1312,6 +1312,7 @@ catalogConfigRouter.get(
           name: String(p.name),
           categoryName: p.category_name ? String(p.category_name) : '',
           isActive: Number(p.is_active) === 1,
+          kitchenPrintEnabled: Number(p.kitchen_print_enabled ?? 0) === 1,
           variants: variants
             .filter((v) => String(v.product_id) === String(p.id))
             .map((v) => ({
@@ -1340,7 +1341,7 @@ catalogConfigRouter.patch(
     try {
       await connection.beginTransaction();
       const [rows] = await connection.query<RowDataPacket[]>(
-        'SELECT id,name,category_id,is_active FROM products WHERE organization_id=? AND id=? FOR UPDATE',
+        'SELECT id,name,category_id,is_active,kitchen_print_enabled FROM products WHERE organization_id=? AND id=? FOR UPDATE',
         [req.auth!.org, productId],
       );
       if (!rows[0]) {
@@ -1354,13 +1355,19 @@ catalogConfigRouter.patch(
           : typeof body.isActive === 'boolean'
             ? body.isActive
             : null;
-      if (!nextName || nextActive === null) {
+      const nextKitchenPrint =
+        body.kitchenPrintEnabled === undefined
+          ? Number(rows[0].kitchen_print_enabled ?? 0) === 1
+          : typeof body.kitchenPrintEnabled === 'boolean'
+            ? body.kitchenPrintEnabled
+            : null;
+      if (!nextName || nextActive === null || nextKitchenPrint === null) {
         await connection.rollback();
         return sendError(
           res,
           400,
           'INVALID_PRODUCT',
-          'Enter a valid product name and active flag.',
+          'Enter a valid product name, active flag, and kitchen print flag.',
         );
       }
       const at = new Date();
@@ -1382,8 +1389,16 @@ catalogConfigRouter.patch(
         }
       }
       await connection.query(
-        'UPDATE products SET name=?,category_id=?,is_active=?,updated_at=? WHERE organization_id=? AND id=?',
-        [nextName, nextCatId, nextActive ? 1 : 0, at, req.auth!.org, productId],
+        'UPDATE products SET name=?,category_id=?,is_active=?,kitchen_print_enabled=?,updated_at=? WHERE organization_id=? AND id=?',
+        [
+          nextName,
+          nextCatId,
+          nextActive ? 1 : 0,
+          nextKitchenPrint ? 1 : 0,
+          at,
+          req.auth!.org,
+          productId,
+        ],
       );
       await audit(
         connection,
@@ -1395,11 +1410,17 @@ catalogConfigRouter.patch(
         {
           name: nextName,
           isActive: nextActive,
+          kitchenPrintEnabled: nextKitchenPrint,
         },
         at,
       );
       await connection.commit();
-      return res.json({ id: productId, name: nextName, isActive: nextActive });
+      return res.json({
+        id: productId,
+        name: nextName,
+        isActive: nextActive,
+        kitchenPrintEnabled: nextKitchenPrint,
+      });
     } catch (error) {
       await connection.rollback().catch(() => undefined);
       return next(error);

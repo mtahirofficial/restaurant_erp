@@ -352,6 +352,7 @@ export function ProductForm(props: FormProps) {
             variantName: data.get('variantName'),
             categoryName: data.get('categoryName') || '',
             priceMinor: parseMinorUnits(String(data.get('price'))),
+            kitchenPrintEnabled: data.get('kitchenPrintEnabled') === 'on',
           }),
         )
       }
@@ -375,6 +376,10 @@ export function ProductForm(props: FormProps) {
       <label>
         Sale price
         <input name="price" inputMode="decimal" required />
+      </label>
+      <label className="form-checkbox">
+        <input name="kitchenPrintEnabled" type="checkbox" />
+        <span>Send to kitchen print</span>
       </label>
     </FormFrame>
   );

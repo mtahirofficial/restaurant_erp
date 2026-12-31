@@ -1560,7 +1560,7 @@ posRouter.get(
         ),
         pool.query<RowDataPacket[]>(
           `SELECT v.id,v.product_id,p.category_id,c.name category_name,v.code,v.name,
-          p.name product_name,p.product_type,v.price_minor
+          p.name product_name,p.product_type,p.kitchen_print_enabled,v.price_minor
          FROM products p JOIN product_variants v ON v.organization_id=p.organization_id AND v.product_id=p.id
          LEFT JOIN product_categories c ON c.organization_id=p.organization_id AND c.id=p.category_id
          WHERE p.organization_id=? AND p.is_active=1 AND v.is_active=1
@@ -1606,6 +1606,25 @@ posRouter.get(
         organizationId,
         catalogRows.map((row) => String(row.product_id)),
       );
+      let discountPresetRows: RowDataPacket[] = [];
+      try {
+        const [presets] = await pool.query<RowDataPacket[]>(
+          `SELECT id,code,name,discount_type,CAST(value AS CHAR) value,
+            CASE WHEN max_discount_minor IS NULL THEN NULL ELSE CAST(max_discount_minor AS CHAR) END max_discount_minor
+           FROM discount_presets WHERE organization_id=? AND is_active=1 ORDER BY name`,
+          [organizationId],
+        );
+        discountPresetRows = presets;
+      } catch (err) {
+        if (!(
+          err &&
+          typeof err === 'object' &&
+          'code' in err &&
+          (err as { code?: string }).code === 'ER_NO_SUCH_TABLE'
+        )) {
+          throw err;
+        }
+      }
 
       const products = catalogRows.map((row) => {
         const type = String(row.product_type);
@@ -1619,6 +1638,7 @@ posRouter.get(
           name: String(row.name),
           productName: String(row.product_name),
           productType: type,
+          kitchenPrintEnabled: Number(row.kitchen_print_enabled ?? 0) === 1,
           priceMinor: safeMinor(row.price_minor),
           available,
           modifierGroups: modifierGroupsByProduct.get(String(row.product_id).toLowerCase()) ?? [],
@@ -1655,6 +1675,14 @@ posRouter.get(
           id: String(row.id),
           name: String(row.name),
           rateBasisPoints: Number(row.rate_basis_points),
+        })),
+        discountPresets: discountPresetRows.map((p) => ({
+          id: String(p.id),
+          code: String(p.code),
+          name: String(p.name),
+          discountType: String(p.discount_type) as 'fixed' | 'percent',
+          value: String(p.value),
+          maxDiscountMinor: p.max_discount_minor == null ? null : String(p.max_discount_minor),
         })),
         drafts: draftRows.map((row) => ({
           id: String(row.id),

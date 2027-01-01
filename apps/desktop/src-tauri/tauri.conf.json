@@ -11,7 +11,15 @@
   },
   "app": {
     "windows": [
-      { "title": "Restaurant POS", "width": 1280, "height": 800, "minWidth": 900, "minHeight": 600 }
+      {
+        "title": "Restaurant POS",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "maximized": true,
+        "visible": false
+      }
     ],
     "security": { "csp": null }
   },

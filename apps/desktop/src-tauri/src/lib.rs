@@ -242,6 +242,10 @@ pub fn run() {
         .setup(|app| {
             let path = app.path().app_config_dir()?.join("restaurant.db");
             provisioning::recover_app_data_database(&path).map_err(std::io::Error::other)?;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.maximize();
+                let _ = window.show();
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

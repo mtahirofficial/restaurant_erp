@@ -10,6 +10,7 @@ import {
   type ModifierGroupCatalog,
 } from './web-checkout';
 import {
+  addOrIncrementCartLine,
   buildCustomerInvoiceHtml,
   buildKitchenTicketHtml,
   calculatePosTotals,
@@ -488,41 +489,27 @@ export function PosWorkspace({
   function addProduct(product: Product) {
     const groups = product.modifierGroups ?? [];
     if (groups.length > 0) {
-      const existing = lines.find((line) => line.variantId === product.id);
-      if (existing && printedItemIds.includes(existing.id)) {
-        changed();
-        setLines((old) =>
-          old.map((line) =>
-            line.id === existing.id
-              ? { ...line, quantity: Math.min(999, line.quantity + 1) }
-              : line,
-          ),
-        );
-        return;
-      }
+      // Always open the picker in ADD mode so the same product can be added with
+      // different modifier configurations; editing an existing line uses "Edit modifiers".
       setModifierPicker({
         product,
-        lineId: existing?.id ?? null,
-        selectedIds: existing
-          ? (existing.modifiers ?? [])
-              .map((mod) => mod.modifierId)
-              .filter((id): id is string => Boolean(id))
-          : [],
+        lineId: null,
+        selectedIds: [],
         error: '',
       });
       return;
     }
     changed();
-    setLines((old) => {
-      const existing = old.find((line) => line.variantId === product.id);
-      return existing
-        ? old.map((line) =>
-            line.id === existing.id
-              ? { ...line, quantity: Math.min(999, line.quantity + 1) }
-              : line,
-          )
-        : [...old, { id: newId(), variantId: product.id, quantity: 1, notes: '', product }];
-    });
+    setLines((old) =>
+      addOrIncrementCartLine(
+        old,
+        { id: newId(), variantId: product.id, quantity: 1, notes: '', product, modifiers: [] },
+        {
+          maxQuantity: 999,
+          isLocked: (line) => printedItemIds.includes(line.id),
+        },
+      ),
+    );
   }
   function openLineModifiers(line: Line) {
     const product = catalog.products.find((p) => p.id === line.variantId) ?? line.product;
@@ -613,8 +600,8 @@ export function PosWorkspace({
     setLines((old) =>
       existingLine
         ? old.map((line) => (line.id === existingLine.id ? { ...line, modifiers: chosen } : line))
-        : [
-            ...old,
+        : addOrIncrementCartLine(
+            old,
             {
               id: newId(),
               variantId: product.id,
@@ -623,7 +610,11 @@ export function PosWorkspace({
               product,
               modifiers: chosen,
             },
-          ],
+            {
+              maxQuantity: 999,
+              isLocked: (line) => printedItemIds.includes(line.id),
+            },
+          ),
     );
     setModifierPicker(null);
   }

@@ -706,28 +706,12 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     }
     const groups = product.modifierGroups ?? [];
     if (groups.length > 0) {
-      const existing = lines.find((line) => line.variantId === product.id);
-      const existingPrinted =
-        existing && data?.kitchenPrintJobs.some((job) => job.order_item_id === existing.id);
-      if (existing && existingPrinted) {
-        setError('');
-        setNotice('');
-        setSavedAt(null);
-        setLines((current) =>
-          current.map((line) =>
-            line.id === existing.id ? { ...line, quantity: line.quantity + 1 } : line,
-          ),
-        );
-        return;
-      }
+      // Always open the picker in ADD mode so the same product can be added with
+      // different modifier configurations; editing an existing line uses "Edit modifiers".
       setModifierPicker({
         product,
-        lineId: existing?.id ?? null,
-        selectedIds: existing
-          ? existing.modifiers
-              .map((mod) => mod.modifierId)
-              .filter((id): id is string => Boolean(id))
-          : [],
+        lineId: null,
+        selectedIds: [],
         error: '',
       });
       return;
@@ -736,18 +720,25 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     setNotice('');
     setSavedAt(null);
     setLines((current) =>
-      addOrIncrementCartLine(current, {
-        id: crypto.randomUUID(),
-        variantId: product.id,
-        productName: product.productName,
-        variantName: product.name,
-        quantity: 1,
-        unitPriceMinor: BigInt(product.priceMinor),
-        taxRateBasisPoints: selectedTax?.rateBasisPoints ?? 0,
-        taxRateName: selectedTax?.name ?? null,
-        notes: '',
-        modifiers: [],
-      }),
+      addOrIncrementCartLine(
+        current,
+        {
+          id: crypto.randomUUID(),
+          variantId: product.id,
+          productName: product.productName,
+          variantName: product.name,
+          quantity: 1,
+          unitPriceMinor: BigInt(product.priceMinor),
+          taxRateBasisPoints: selectedTax?.rateBasisPoints ?? 0,
+          taxRateName: selectedTax?.name ?? null,
+          notes: '',
+          modifiers: [],
+        },
+        {
+          isLocked: (line) =>
+            Boolean(data?.kitchenPrintJobs.some((job) => job.order_item_id === line.id)),
+        },
+      ),
     );
   }
   function openLineModifiers(line: PosDraftLine) {
@@ -843,8 +834,8 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
         ? current.map((line) =>
             line.id === existingLine.id ? { ...line, modifiers: chosen } : line,
           )
-        : [
-            ...current,
+        : addOrIncrementCartLine(
+            current,
             {
               id: crypto.randomUUID(),
               variantId: product.id,
@@ -857,7 +848,11 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
               notes: '',
               modifiers: chosen,
             },
-          ],
+            {
+              isLocked: (line) =>
+                Boolean(data?.kitchenPrintJobs.some((job) => job.order_item_id === line.id)),
+            },
+          ),
     );
     setModifierPicker(null);
   }

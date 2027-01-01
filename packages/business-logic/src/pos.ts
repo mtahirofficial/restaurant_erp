@@ -15,16 +15,114 @@ export interface PosLineInput {
   notes?: string;
 }
 
-export function addOrIncrementCartLine<
-  T extends { id: string; variantId: string; quantity: number },
->(lines: T[], selected: T): T[] {
+export interface CartLineModifierIdentity {
+  modifierId?: string | null | undefined;
+  modifierGroupId?: string | null | undefined;
+  id?: string | null | undefined;
+  quantity?: number | null | undefined;
+  name?: string | undefined;
+}
+
+export interface CartLineMatchable {
+  id: string;
+  productId?: string | null | undefined;
+  variantId: string;
+  quantity: number;
+  modifiers?: readonly CartLineModifierIdentity[] | undefined;
+}
+
+export function canonicalModifierSelectionKey(
+  modifiers: readonly CartLineModifierIdentity[] | undefined,
+): string {
+  if (!modifiers || modifiers.length === 0) return '';
+  return modifiers
+    .map((modifier) => {
+      const catalogId = (modifier.modifierId ?? '').trim().toLowerCase();
+      const fallbackId = (modifier.id ?? '').trim().toLowerCase();
+      const qty = modifier.quantity ?? 1;
+      if (!Number.isSafeInteger(qty) || qty < 1) {
+        throw new RangeError('Modifier quantity must be a positive whole number');
+      }
+      const identity = catalogId
+        ? `m:${catalogId}`
+        : fallbackId
+          ? `l:${fallbackId}`
+          : `n:${(modifier.name ?? '').trim().toLowerCase()}`;
+      return `${identity}|q:${qty}`;
+    })
+    .sort()
+    .join(',');
+}
+
+export function cartItemMatchKey(line: Omit<CartLineMatchable, 'id' | 'quantity'>): string {
+  const productKey = (line.productId ?? '').trim().toLowerCase();
+  const variantKey = line.variantId.trim().toLowerCase();
+  const modKey = canonicalModifierSelectionKey(line.modifiers);
+  return `${productKey}::${variantKey}::${modKey}`;
+}
+
+export function areCartLinesMatching(
+  left: Omit<CartLineMatchable, 'id' | 'quantity'>,
+  right: Omit<CartLineMatchable, 'id' | 'quantity'>,
+): boolean {
+  if (left.variantId.trim().toLowerCase() !== right.variantId.trim().toLowerCase()) {
+    return false;
+  }
+  const leftProduct = (left.productId ?? '').trim().toLowerCase();
+  const rightProduct = (right.productId ?? '').trim().toLowerCase();
+  if (leftProduct && rightProduct && leftProduct !== rightProduct) {
+    return false;
+  }
+  const leftKey = canonicalModifierSelectionKey(left.modifiers);
+  const rightKey = canonicalModifierSelectionKey(right.modifiers);
+  if (leftKey !== rightKey) return false;
+  // Also enforce modifierGroupId equality when both sides supply group identity.
+  const leftWithGroup = (left.modifiers ?? []).map((m) => ({
+    key: canonicalModifierSelectionKey([m]),
+    group: (m.modifierGroupId ?? '').trim().toLowerCase(),
+  }));
+  const rightWithGroup = (right.modifiers ?? []).map((m) => ({
+    key: canonicalModifierSelectionKey([m]),
+    group: (m.modifierGroupId ?? '').trim().toLowerCase(),
+  }));
+  if (
+    leftWithGroup.length > 0 &&
+    leftWithGroup.every((entry) => entry.group) &&
+    rightWithGroup.every((entry) => entry.group)
+  ) {
+    const leftGroupSig = leftWithGroup
+      .map((entry) => `${entry.group}|${entry.key}`)
+      .sort()
+      .join(',');
+    const rightGroupSig = rightWithGroup
+      .map((entry) => `${entry.group}|${entry.key}`)
+      .sort()
+      .join(',');
+    return leftGroupSig === rightGroupSig;
+  }
+  return true;
+}
+
+export interface AddOrIncrementCartLineOptions<T extends CartLineMatchable> {
+  maxQuantity?: number;
+  isLocked?: (line: T) => boolean;
+}
+
+export function addOrIncrementCartLine<T extends CartLineMatchable>(
+  lines: T[],
+  selected: T,
+  options?: AddOrIncrementCartLineOptions<T>,
+): T[] {
   if (!Number.isSafeInteger(selected.quantity) || selected.quantity < 1)
     throw new RangeError('Item quantity must be a positive whole number');
-  const existing = lines.find((line) => line.variantId === selected.variantId);
+  const maxQuantity = options?.maxQuantity;
+  const isLocked = options?.isLocked;
+  const existing = lines.find((line) => areCartLinesMatching(line, selected) && !isLocked?.(line));
   if (!existing) return [...lines, selected];
-  const quantity = existing.quantity + selected.quantity;
-  if (!Number.isSafeInteger(quantity))
+  const rawQuantity = existing.quantity + selected.quantity;
+  if (!Number.isSafeInteger(rawQuantity))
     throw new RangeError('Item quantity exceeds the supported range');
+  const quantity = maxQuantity !== undefined ? Math.min(maxQuantity, rawQuantity) : rawQuantity;
   return lines.map((line) => (line.id === existing.id ? { ...line, quantity } : line));
 }
 

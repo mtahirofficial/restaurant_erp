@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useUrlTab } from './use-url-tab';
 import {
   formatMinor,
   workspaceRequest,
@@ -9,6 +10,13 @@ import {
 } from './workspace-data';
 
 type InventoryTab = 'balances' | 'adjustments' | 'wastage' | 'counts' | 'conversions';
+const INVENTORY_TABS: readonly InventoryTab[] = [
+  'balances',
+  'adjustments',
+  'wastage',
+  'counts',
+  'conversions',
+];
 
 function newOpId() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
@@ -37,7 +45,7 @@ export function InventoryOpsPanel({
   children: React.ReactNode;
   onBalanceChanged: () => void;
 }) {
-  const [tab, setTab] = useState<InventoryTab>('balances');
+  const [tab, setTab] = useUrlTab<InventoryTab>('tab', INVENTORY_TABS, 'balances');
   const [locations, setLocations] = useState<WorkspaceRow[]>([]);
   const [ingredients, setIngredients] = useState<WorkspaceRow[]>([]);
   const [units, setUnits] = useState<WorkspaceRow[]>(initialUnits);

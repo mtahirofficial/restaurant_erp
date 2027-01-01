@@ -1,4 +1,5 @@
 import { initializeLocalDatabase } from './database';
+import { pullCloudConfig } from './config-sync';
 import { getPairedDeviceId } from './device-config';
 import { invoke } from '@tauri-apps/api/core';
 import { validateSyncPayloadContract } from '@restaurant/validation';
@@ -72,6 +73,7 @@ export interface LocalSyncSummary {
   pendingMaterialization: number;
   pendingDownload: number;
   appliedInboundCount: number;
+  configUpdated: boolean;
   completedOrders: CompletedOrderNotice[];
   failed: number;
   offline: boolean;
@@ -211,6 +213,7 @@ export async function syncSummary(): Promise<LocalSyncSummary> {
     pendingMaterialization: Number(rows[0]?.materialization ?? 0),
     pendingDownload: 0,
     appliedInboundCount: 0,
+    configUpdated: false,
     completedOrders: [],
     failed: Math.max(Number(rows[0]?.failed ?? 0), Number(errRows[0]?.cnt ?? 0)),
     offline: !navigator.onLine,
@@ -538,6 +541,7 @@ export function synchronizeOutbox(input: SyncInput): Promise<LocalSyncSummary> {
     const upload = await uploadOutbox(input);
     if (upload.error) errors.push(upload.error);
     let appliedInboundCount = 0;
+    let configUpdated = false;
     let pendingDownload = 0;
     let completedOrders: CompletedOrderNotice[] = [];
     if (navigator.onLine && getPairedDeviceId()) {
@@ -555,6 +559,27 @@ export function synchronizeOutbox(input: SyncInput): Promise<LocalSyncSummary> {
         } catch (cause) {
           errors.push(cause instanceof Error ? cause.message : 'Inbound sync failed.');
         }
+        try {
+          const cfg = await pullCloudConfig({
+            organizationId: input.organizationId,
+            branchId: input.branchId,
+            accessToken: input.accessToken,
+          });
+          configUpdated = cfg.updated;
+          if (cfg.updated && typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('desktop-sync-applied', {
+                detail: {
+                  appliedCount: 1,
+                  domains: ['catalog', 'settings'],
+                  completedOrders: [],
+                },
+              }),
+            );
+          }
+        } catch (cause) {
+          errors.push(cause instanceof Error ? cause.message : 'Configuration sync failed.');
+        }
       }
     }
     const base = await syncSummary();
@@ -564,11 +589,13 @@ export function synchronizeOutbox(input: SyncInput): Promise<LocalSyncSummary> {
     else if (appliedInboundCount > 0 && upload.uploaded > 0)
       parts.push(`Uploaded ${upload.uploaded}, received ${appliedInboundCount} update(s).`);
     else if (appliedInboundCount > 0) parts.push(`Received ${appliedInboundCount} update(s).`);
+    else if (configUpdated) parts.push('Configuration updated.');
     else if (upload.uploaded > 0) parts.push(`Uploaded ${upload.uploaded} event(s).`);
     else parts.push('Up to date.');
     return {
       ...base,
       appliedInboundCount,
+      configUpdated,
       pendingDownload,
       completedOrders,
       lastError: errors[0] ?? base.lastError,

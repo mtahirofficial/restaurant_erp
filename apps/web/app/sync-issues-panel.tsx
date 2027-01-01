@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { useUrlTab } from './use-url-tab';
 import {
   buildLoginUrl,
   currentReturnPath,
@@ -80,7 +81,11 @@ export function SyncIssuesPanel() {
     unresolvedErrors: 0,
   });
   const [canManage, setCanManage] = useState(false);
-  const [filter, setFilter] = useState<FilterMode>('unresolved');
+  const [filter, setFilter] = useUrlTab<FilterMode>(
+    'tab',
+    ['unresolved', 'issues', 'all'] as const,
+    'unresolved',
+  );
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);

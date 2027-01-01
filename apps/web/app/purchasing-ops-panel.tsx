@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useUrlTab } from './use-url-tab';
 import {
   formatMinor,
   parseMinorUnits,
@@ -9,6 +10,13 @@ import {
 } from './workspace-data';
 
 type PurchaseTab = 'suppliers' | 'orders' | 'receive' | 'payments' | 'returns';
+const PURCHASE_TABS: readonly PurchaseTab[] = [
+  'receive',
+  'orders',
+  'payments',
+  'returns',
+  'suppliers',
+];
 
 function newOpId() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
@@ -24,7 +32,7 @@ function statusPill(status: string) {
 }
 
 export function PurchasingOpsPanel({ access, currency }: { access: string[]; currency: string }) {
-  const [tab, setTab] = useState<PurchaseTab>('receive');
+  const [tab, setTab] = useUrlTab<PurchaseTab>('tab', PURCHASE_TABS, 'receive');
   const [suppliers, setSuppliers] = useState<WorkspaceRow[]>([]);
   const [locations, setLocations] = useState<WorkspaceRow[]>([]);
   const [ingredients, setIngredients] = useState<WorkspaceRow[]>([]);

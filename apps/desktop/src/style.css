@@ -2512,6 +2512,10 @@ svg {
 .kitchen-print-status.submitted {
   color: #287246;
 }
+.kitchen-print-status.enabled {
+  color: #1f694d;
+  font-weight: 600;
+}
 .kitchen-print-button {
   width: 26px;
   height: 26px;

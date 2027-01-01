@@ -16,6 +16,7 @@ import {
   SYNC_EVENT_TYPES,
   validateSyncPayloadContract,
 } from '@restaurant/validation';
+import { isValidConfigVersion, loadCloudConfigSnapshot } from './config-sync.js';
 import {
   clampCronBatchSize,
   extractCronSecretHeader,
@@ -857,6 +858,51 @@ syncRouter.get(
         })),
         nextCursor: rows.at(-1)?.cloud_sequence ?? after,
         applied: true,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+syncRouter.get(
+  '/config',
+  authenticate,
+  requirePermission('sync.pull'),
+  syncPollLimiter,
+  async (request, response, next) => {
+    try {
+      const scope = await deviceContext(request, response);
+      if (!scope) return;
+      const queryVersion =
+        typeof request.query.version === 'string' ? request.query.version.trim().toLowerCase() : '';
+      const headerEtag =
+        typeof request.headers['if-none-match'] === 'string'
+          ? request.headers['if-none-match']
+              .replace(/^W\//, '')
+              .replace(/"/g, '')
+              .trim()
+              .toLowerCase()
+          : '';
+      const requestedVersion = isValidConfigVersion(queryVersion)
+        ? queryVersion
+        : isValidConfigVersion(headerEtag)
+          ? headerEtag
+          : '';
+      const { version, config } = await loadCloudConfigSnapshot(
+        getMysqlPool(),
+        scope.organizationId,
+        scope.branchId,
+      );
+      response.setHeader('Cache-Control', 'no-store');
+      response.setHeader('ETag', `"${version}"`);
+      if (requestedVersion && requestedVersion === version) {
+        return response.json({ changed: false, version });
+      }
+      return response.json({
+        changed: true,
+        version,
+        ...config,
       });
     } catch (error) {
       return next(error);

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { PosDevicesPanel } from './pos-devices-panel';
+import { useUrlTab } from './use-url-tab';
 import { formatMinor, parseMinorUnits, workspaceRequest } from './workspace-data';
 
 type Tab = 'taxes' | 'discounts' | 'tables' | 'modifiers' | 'customers' | 'devices';
@@ -116,7 +117,8 @@ export function SettingsPanel({ access, currency }: { access: string[]; currency
   if (canCustView) tabs.push({ id: 'customers', label: 'Customers' });
   if (canDevicesManage) tabs.push({ id: 'devices', label: 'POS Devices' });
 
-  const [tab, setTab] = useState<Tab>(tabs[0]?.id ?? 'taxes');
+  const allowedTabIds = tabs.map((t) => t.id);
+  const [tab, setTab] = useUrlTab<Tab>('tab', allowedTabIds, tabs[0]?.id ?? 'taxes');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -146,6 +148,18 @@ export function SettingsPanel({ access, currency }: { access: string[]; currency
   const [custSearch, setCustSearch] = useState('');
   const [syncNotice, setSyncNotice] = useState('');
   const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    setError('');
+    setNotice('');
+    setEditingTax(null);
+    setEditingDiscount(null);
+    setEditingTable(null);
+    setEditingGroup(null);
+    setEditingOption(null);
+    setAssignProduct(null);
+    setEditingCustomer(null);
+  }, [tab]);
 
   const load = useCallback(async () => {
     setError('');

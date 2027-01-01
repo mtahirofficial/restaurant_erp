@@ -5,9 +5,9 @@
   "devFiles": [],
   "polyfillFiles": [],
   "lowPriorityFiles": [
-    "static/uIP_c8Ck9HuHgDistBh3b/_buildManifest.js",
-    "static/uIP_c8Ck9HuHgDistBh3b/_ssgManifest.js",
-    "static/uIP_c8Ck9HuHgDistBh3b/_clientMiddlewareManifest.js"
+    "static/_21VGWYOqippnL362G5d9/_buildManifest.js",
+    "static/_21VGWYOqippnL362G5d9/_ssgManifest.js",
+    "static/_21VGWYOqippnL362G5d9/_clientMiddlewareManifest.js"
   ],
   "rootMainFiles": [],
   "rootMainFilesTree": {},

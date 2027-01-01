@@ -1,6 +1,7 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { useUrlTab } from '../use-url-tab';
 import { ProfitReportView, type ReportQuery } from '../../../../packages/ui/src/ProfitReport';
 import type { ProfitReport } from '@restaurant/types';
 import { resolveApiBaseUrl } from '../api-base';
@@ -39,11 +40,15 @@ const TABS: Array<{ id: ReportTab; label: string; perms: string[] }> = [
   },
 ];
 
-export default function ReportsPage() {
+function ReportsPageContent() {
   const router = useRouter();
   const [syncVersion, setSyncVersion] = useState(0);
   const [perms, setPerms] = useState<string[] | null>(null);
-  const [active, setActive] = useState<ReportTab | null>(null);
+
+  const visible = perms ? TABS.filter((t) => t.perms.every((p) => perms.includes(p))) : [];
+  const allowedIds = visible.map((t) => t.id);
+  const defaultTab = visible.find((t) => t.id === 'profit')?.id ?? visible[0]?.id ?? 'profit';
+  const [active, setActive] = useUrlTab<ReportTab>('tab', allowedIds, defaultTab);
 
   useEffect(() => {
     let live = true;
@@ -56,9 +61,6 @@ export default function ReportsPage() {
         }
         const granted = (res.user.permissions ?? []) as string[];
         setPerms(granted);
-        const visible = TABS.filter((t) => t.perms.every((p) => granted.includes(p)));
-        const defaultTab = visible.find((t) => t.id === 'profit')?.id ?? visible[0]?.id ?? null;
-        setActive(defaultTab);
       })
       .catch(() => {
         if (live) setPerms([]);
@@ -114,8 +116,7 @@ export default function ReportsPage() {
       </main>
     );
   }
-  const visible = TABS.filter((t) => t.perms.every((p) => perms.includes(p)));
-  if (!visible.length || !active) {
+  if (!visible.length) {
     return (
       <main className="dashboard">
         <section>
@@ -148,5 +149,21 @@ export default function ReportsPage() {
         <BackofficeReportsPanel key={active} reportId={active} />
       )}
     </>
+  );
+}
+
+export default function ReportsPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="dashboard">
+          <section>
+            <p role="status">Loading reports…</p>
+          </section>
+        </main>
+      }
+    >
+      <ReportsPageContent />
+    </Suspense>
   );
 }

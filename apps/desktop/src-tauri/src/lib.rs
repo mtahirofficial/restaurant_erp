@@ -222,6 +222,12 @@ pub fn run() {
             ),
             kind: tauri_plugin_sql::MigrationKind::Up,
         },
+        tauri_plugin_sql::Migration {
+            version: 31,
+            description: "add config sync state table for versioned cloud config synchronization",
+            sql: include_str!("../../../../database/sqlite/migrations/031_config_sync_state.sql"),
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
     ];
     tauri::Builder::default()
         .plugin(

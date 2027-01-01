@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { useUrlTab } from './use-url-tab';
 import {
   buildLoginUrl,
   currentReturnPath,
@@ -37,7 +38,6 @@ export function PrintingSettings() {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [printers, setPrinters] = useState<Printer[]>([]);
   const [history, setHistory] = useState<History[]>([]);
-  const [tab, setTab] = useState<'settings' | 'history'>('settings');
   const [editing, setEditing] = useState<Printer | null>(null);
   const [branch, setBranch] = useState('');
   const [width, setWidth] = useState<58 | 80>(80);
@@ -48,6 +48,18 @@ export function PrintingSettings() {
   const [notice, setNotice] = useState('');
   const canEdit = permissions?.includes('printing.settings') ?? false;
   const canHistory = permissions?.includes('printing.history.view') ?? false;
+  const allowedTabs: Array<'settings' | 'history'> =
+    permissions === null
+      ? ['settings', 'history']
+      : [
+          ...(canEdit ? (['settings'] as const) : []),
+          ...(canHistory ? (['history'] as const) : []),
+        ];
+  const [tab, setTab] = useUrlTab<'settings' | 'history'>(
+    'tab',
+    allowedTabs,
+    allowedTabs[0] ?? 'history',
+  );
 
   useEffect(() => {
     let live = true;
@@ -71,7 +83,6 @@ export function PrintingSettings() {
       setPrinters(config.printers);
       setHistory(records.rows);
       setBranch((current) => current || String(config.branches[0]?.id ?? ''));
-      if (!settings) setTab('history');
     })().catch((cause: unknown) => {
       if (!live) return;
       if (isAuthStatusError(cause)) {
@@ -197,9 +208,12 @@ export function PrintingSettings() {
           <p role="status">Loading printing settings…</p>
         ) : (
           <>
-            <div className="area-toolbar" role="group" aria-label="Printing sections">
+            <div className="area-toolbar" role="tablist" aria-label="Printing sections">
               {canEdit && (
                 <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'settings'}
                   className={tab === 'settings' ? '' : 'secondary'}
                   onClick={() => setTab('settings')}
                 >
@@ -208,6 +222,9 @@ export function PrintingSettings() {
               )}
               {canHistory && (
                 <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'history'}
                   className={tab === 'history' ? '' : 'secondary'}
                   onClick={() => setTab('history')}
                 >

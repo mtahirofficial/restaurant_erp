@@ -192,6 +192,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
     pendingMaterialization: 0,
     pendingDownload: 0,
     appliedInboundCount: 0,
+    configUpdated: false,
     completedOrders: [],
     failed: 0,
     offline: !navigator.onLine,
@@ -467,6 +468,7 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
           }
           if (
             summary.appliedInboundCount > 0 ||
+            summary.configUpdated ||
             newlyCompleted.length > 0 ||
             options?.manual ||
             dataSourceRef.current === 'cloud'
@@ -2495,6 +2497,9 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                           const print = data.kitchenPrintJobs.find(
                             (job) => job.order_item_id === line.id,
                           );
+                          const kitchenEnabled =
+                            data.products.find((p) => p.id === line.variantId)
+                              ?.kitchenPrintEnabled === true;
                           return print ? (
                             <small className={`kitchen-print-status ${print.status}`}>
                               {print.status === 'submitted'
@@ -2504,7 +2509,13 @@ export function PosApp({ grant, csrfToken, accessToken, onLogout }: Props) {
                                   : print.status}
                             </small>
                           ) : (
-                            <small className="kitchen-print-status">Not printed</small>
+                            <small
+                              className={`kitchen-print-status${kitchenEnabled ? ' enabled' : ''}`}
+                            >
+                              {kitchenEnabled
+                                ? 'Not printed · Kitchen print'
+                                : 'Not printed · Kitchen print off'}
+                            </small>
                           );
                         })()}
                         {line.modifiers.map((modifier) => (

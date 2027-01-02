@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,10 +12,21 @@ const buildIdPath = path.join(webDir, '.next', 'BUILD_ID');
 const requireFromApi = createRequire(path.join(apiDir, 'package.json'));
 const requireFromWeb = createRequire(path.join(webDir, 'package.json'));
 
-// Load optional local/shared API env file without overwriting platform-injected variables.
+// Load the first available env file without overwriting platform-injected variables.
+// Persistent ~/staging/shared/.env.staging survives Hostinger auto-deploys cleanly.
 const dotenv = requireFromApi('dotenv');
-const apiEnvPath = path.join(apiDir, '.env');
-if (existsSync(apiEnvPath)) dotenv.config({ path: apiEnvPath });
+const envCandidates = [
+  process.env.ENV_FILE?.trim(),
+  path.join(apiDir, '.env'),
+  path.join(__dirname, '.env.staging'),
+  path.join(os.homedir(), 'staging', 'shared', '.env.staging'),
+  path.join(os.homedir(), 'staging', 'shared', 'api.env'),
+].filter(Boolean);
+const selectedEnvFile = envCandidates.find((candidate) => existsSync(candidate));
+if (selectedEnvFile) {
+  dotenv.config({ path: selectedEnvFile, override: false });
+  console.log(`[config] Loaded environment defaults from ${path.basename(selectedEnvFile)}`);
+}
 
 if (!existsSync(buildIdPath)) {
   throw new Error(

@@ -13,19 +13,28 @@ const requireFromApi = createRequire(path.join(apiDir, 'package.json'));
 const requireFromWeb = createRequire(path.join(webDir, 'package.json'));
 
 // Load the first available env file without overwriting platform-injected variables.
-// Persistent ~/staging/shared/.env.staging survives Hostinger auto-deploys cleanly.
+// Derive the account home from __dirname too because Hostinger lsnode may override HOME.
 const dotenv = requireFromApi('dotenv');
+const accountRootFromDirname = __dirname.match(/^(\/home\/[^/]+)(?:\/|$)/)?.[1];
+const homeRoots = [...new Set([accountRootFromDirname, os.homedir()].filter(Boolean))];
 const envCandidates = [
   process.env.ENV_FILE?.trim(),
   path.join(apiDir, '.env'),
   path.join(__dirname, '.env.staging'),
-  path.join(os.homedir(), 'staging', 'shared', '.env.staging'),
-  path.join(os.homedir(), 'staging', 'shared', 'api.env'),
+  ...homeRoots.map((root) => path.join(root, 'staging', 'shared', '.env.staging')),
+  ...homeRoots.map((root) => path.join(root, 'staging', 'shared', 'api.env')),
 ].filter(Boolean);
 const selectedEnvFile = envCandidates.find((candidate) => existsSync(candidate));
 if (selectedEnvFile) {
-  dotenv.config({ path: selectedEnvFile, override: false });
-  console.log(`[config] Loaded environment defaults from ${path.basename(selectedEnvFile)}`);
+  const loaded = dotenv.config({ path: selectedEnvFile, override: false });
+  if (loaded.error) {
+    console.error(
+      `[config] Failed to load ${path.basename(selectedEnvFile)}:`,
+      loaded.error.message,
+    );
+  } else {
+    console.log(`[config] Loaded environment defaults from ${path.basename(selectedEnvFile)}`);
+  }
 }
 
 if (!existsSync(buildIdPath)) {
